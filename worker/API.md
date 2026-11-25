@@ -16,14 +16,38 @@ The same spec as OpenAPI 3.1, for Swagger UI, Redoc or a client generator: [open
 | `POST` | [`/publish`](#post-publish) | Publish records into the bearer's own repos: one record, one commit, or one commit per repo in one transaction | grant |
 | `POST` | [`/mcp`](#post-mcp) | MCP server: `search`, `repos`, `get`, `publish` | grant, for `publish` |
 
+Any route, and any MCP tool, can also be priced: see [Payment](#payment).
+
 ### Authentication
 
 **grant** (`http`, scheme `bearer`): a fangorn.network grant token, as `Authorization: Bearer <token>`. A person gets one at the deployment's `connect` URL ([`Manifest`](#manifest)). It lets the app publish to the listed repos of *their* account, on their signature: fangorn.network signs each update with their wallet, and the Worker never holds their keys.
 
+**payment** ([x402](https://x402.org) v2): when `Config.x402` prices a route, a request without a payment gets `402` and a `PAYMENT-REQUIRED` header naming what to pay. The client signs a payment and sends it again with a `PAYMENT-SIGNATURE` header. See [Payment](#payment).
+
+### Payment
+
+`Config.x402` prices each route on its own, keyed `"METHOD /path"` (x402's route patterns: `*` matches the rest of the path). A route it doesn't list stays free. `/api.json` lists the prices under `x402`, so a client can see what costs what before it asks.
+
+```json
+"x402": {
+  "payTo": "0x…",
+  "routes": {
+    "GET /search": "$0.001",
+    "GET /view.json": { "price": "$0.25", "description": "the whole index" },
+    "POST /mcp/search": "$0.01",
+    "POST /mcp/get": { "price": "$0.002", "payTo": "0x…" }
+  }
+}
+```
+
+- **MCP, per tool.** A `tools/call` is priced as `/mcp/<tool>` first, then as `/mcp`. So `POST /mcp/get` charges for calls to `get` only, `POST /mcp/*` for any tool call (`initialize` and `tools/list` stay free, so an agent can see the tools before it pays), and `POST /mcp` for every message.
+- **When it charges.** The payment is verified (by the facilitator) before the route runs and settled only after it answers without error. An HTTP error, a JSON-RPC error, or a tool result with `isError` is never settled, so the payer isn't charged for it. A settled response carries `PAYMENT-RESPONSE` (the transaction) and `cache-control: private`.
+- **Clients.** Any x402 v2 client, e.g. `wrapFetchWithPayment` from `@x402/fetch`, also as the `fetch` of an MCP client's HTTP transport. Payment is in the network's USDC, `exact` scheme. Browsers can read the payment headers: they are in `access-control-expose-headers`.
+
 ### Conventions
 
 - **Content type.** Request and response bodies are `application/json`.
-- **CORS.** Every response carries `access-control-allow-origin: *`. `POST` endpoints answer `OPTIONS` preflights and allow the `authorization`, `content-type` and `mcp-protocol-version` headers.
+- **CORS.** Every response carries `access-control-allow-origin: *`. `POST` endpoints answer `OPTIONS` preflights and allow the `authorization`, `content-type`, `mcp-protocol-version`, `payment-signature` and `x-payment` headers. `OPTIONS` is never charged.
 - **Files.** A payload's `src` is a CID in storage, served at `<gateway>/ipfs/<src>`. `payload.mime`, when present, is the file's media type. A file without `mime` is JSON.
 - **Errors.** Every HTTP error body is an [`Error`](#error).
 
@@ -254,6 +278,7 @@ The Worker's `CONFIG` var. In the ops repo, one `apps.json` entry per app, with 
 | `types` | object | no | `{ "<type>": "<what a record of this type is>" }`, or `{ "<type>": { "description", "schema"?, "rules"? } }`: that type's own checks, run after the base `schema` and `rules`. Documents `type` in `search` and `publish`; when set, `publish` refuses any other type, and so does the index when the app has any checks |
 | `schema` | object \| string | no | The base: a JSON Schema (2020-12) every payload must match, whatever its type, inline or as its CID (inlined at deploy). A type's `schema` takes the same forms |
 | `rules` | rule \| rule[] | no | The base checks, run on every record. A rule is `{ "check": "<publisher>/<repo>/<id>", "with": { …params } }`, or a bundle's CID. A type's `rules` take the same form and run after these. See [Checks](#checks) |
+| `x402` | object | no | Prices: `{ payTo, network?, facilitator?, routes }`. `routes` maps `"METHOD /path"` to a price (`"$0.01"`) or `{ price, description?, payTo?, network? }`. `network` is CAIP-2 (default: `network`'s chain, e.g. `eip155:84532`); `facilitator` defaults to `https://x402.org/facilitator`. See [Payment](#payment) |
 
 ### Checks
 
@@ -282,6 +307,7 @@ The checks run on every `publish`, before any gas, and on every record the index
 | `rules` | rule[] | yes | `Config.rules`, resolved: `{ check, record, src, with }` each. Anyone can fetch them and rerun them over the stitch |
 | `publish` | boolean | yes | Whether publishing is on |
 | `mcp` | string | yes | This deployment's MCP URL |
+| `x402` | object | when `Config.x402` | `{ facilitator, routes }`: each priced route, `"METHOD /path"` → `{ price, network, payTo, description? }` |
 | `connect` | string | when `publish` | fangorn.network's connect page for this app. It names the API's own origin as the app, never a UI's, so a grant matches the API that uses it |
 
 ### View

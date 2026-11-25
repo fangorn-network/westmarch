@@ -19,12 +19,15 @@
 //                        A bearer token reaches the tools as ctx.auth.
 //   anything else        ASSETS (a static site), when bound
 //
+// CONFIG.x402 prices any of these on its own, and MCP tools one by one ("POST /mcp/<tool>"): x402 v2, paid before the
+// route runs, settled only when it answered without error (worker/paywall.js). Routes it doesn't list stay free.
+//
 // CONFIG.index "repos" indexes repos instead of records: each one's head and agent card (src/repos.js). With follow
 // ["*"] that's Fangorn's registry. Its MCP tools are find, repo and read. (No publishView there: with "*" the view's
 // own repo is in the stitch, so each publish would move the root and publish again.)
 //
 // Bindings: DB (D1), AI (Workers AI), ASSETS?, CONFIG (a JSON var: follow (publisher/repo pairs) or repos and publishers?,
-// network, publishView?, name?, publishPerDay?, grantPerDay?, instructions?, types?, schema?, rules?, index?), VALIDATOR (a service
+// network, publishView?, name?, publishPerDay?, grantPerDay?, instructions?, types?, schema?, rules?, index?, x402?), VALIDATOR (a service
 // binding to the app's validator Worker, worker/validator.js) when CONFIG names rules, and the secret INDEXER_KEY: it signs the stitch blocks' uploads and the view's commits, and pays their gas.
 
 import { Fangorn, SupportedNetworks } from "@fangorn-network/sdk";
@@ -36,6 +39,7 @@ import { publishView } from "../src/view.js";
 import { mcpCall, BASE, REPOS_INSTRUCTIONS } from "./mcp.js";
 import { publish, FANGORN } from "./publisher.js";
 import { checkerOf, fileOf, gatesOf, listOf } from "../src/validate.js";
+import { paywallFor, NO_CHARGE, PAYMENT_HEADERS, FACILITATOR } from "./paywall.js";
 
 const AI_MODEL = "@cf/google/embeddinggemma-300m"; // EmbeddingGemma-300m, as src/embed.js runs it locally
 const EMBED_PER_RUN = 100;
@@ -70,16 +74,19 @@ export const indexOf = (env, fangorn, gate, perRun) => (env.CONFIG.index === "re
 export const fangornOf = (env) => Fangorn.create({ privateKey: env.INDEXER_KEY, config: networkOf(env), storage: { signedUrl: {} }, leanCars: true });
 const encode = (env, prompt) => async (texts) =>
     (await env.AI.run(AI_MODEL, { text: texts.map((t) => prompt + t) })).data.map((v) => matryoshka(v));
-const CORS = { "access-control-allow-origin": "*", "access-control-allow-headers": "content-type, authorization, mcp-protocol-version", "access-control-allow-methods": "POST" };
+const CORS = { "access-control-allow-origin": "*", "access-control-allow-headers": `content-type, authorization, mcp-protocol-version, ${PAYMENT_HEADERS.request}`, "access-control-allow-methods": "GET, POST", "access-control-expose-headers": PAYMENT_HEADERS.expose };
 /** Set by worker/pool.js (and stripped from what clients send): the app's public base URL when it's served under a path. */
 export const ORIGIN_HEADER = "x-westmarch-origin";
 const json = (v, status = 200) => new Response(JSON.stringify(v), { status, headers: { "content-type": "application/json", "access-control-allow-origin": "*" } });
+/** The x402 network CONFIG.x402 defaults to: CONFIG.network's chain, as CAIP-2. */
+const x402Network = (env) => `eip155:${networkOf(env).chain.id}`;
 
 /** GET /api.json: what this deployment is and how to use it (worker/API.md, Manifest). `origin` is the API's own. */
-export function manifest(config, { origin, gateway, name }) {
+export function manifest(config, { origin, gateway, name, paywall }) {
     const repos = reposOf(config) ?? [], publish = Boolean(config.publishPerDay), mcp = `${origin}/mcp`;
     return {
         name, network: config.network ?? "baseSepolia", gateway, repos, types: config.types ?? {}, schema: config.schema ?? null, rules: listOf(config.rules), publish, mcp,
+        ...(paywall && { x402: { facilitator: config.x402.facilitator ?? FACILITATOR, routes: priceList(paywall.routes) } }),
         ...(publish && { connect: `${FANGORN}/#/connect?${new URLSearchParams({ app: origin, repos: repos.join(","), name, mcp, ...(config.grantPerDay && { perDay: String(config.grantPerDay) }) })}` }),
     };
 }
@@ -144,15 +151,29 @@ export async function update(env, log = console.log, { fangorn = fangornOf(env),
  * server; `tools` are the app's MCP tools (see worker/mcp.js), added to search, repos and get or replacing one.
  */
 export function indexer({ name, instructions, tools = [] } = {}) {
-    return {
+    const worker = {
         async scheduled(_, env, ctx) { ctx.waitUntil(update(env)); },
 
+        // With CONFIG.x402, each priced route is paid for before it's served (worker/paywall.js); the rest stay free.
         async fetch(req, env) {
+            const paywall = paywallFor(env, x402Network(env)), url = new URL(req.url);
+            if (!paywall || req.method === "OPTIONS") return worker.serve(req, env, { paywall });
+            if (url.pathname !== "/mcp" || req.method !== "POST") return paywall.charge(req, () => worker.serve(req, env, { paywall }));
+            // MCP: one JSON-RPC message, priced by the tool it calls (/mcp/<tool>), else as /mcp.
+            let msg;
+            try { msg = await req.json(); } catch { return json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "not JSON" } }, 400); }
+            const tool = msg?.method === "tools/call" && typeof msg.params?.name === "string" ? msg.params.name : null;
+            const paths = tool ? [`/mcp/${tool}`, "/mcp"] : ["/mcp"];
+            return paywall.charge(req, () => worker.serve(req, env, { paywall, msg }), { paths, body: msg });
+        },
+
+        /** The routes, unpaid. `msg` is /mcp's body when the paywall already read it. */
+        async serve(req, env, { paywall, msg } = {}) {
             const gate = await gatesOf(env.CONFIG), url = new URL(req.url), index = indexOf(env, undefined, gate), gateway = networkOf(env).ipfsGateway;
             const config = env.CONFIG, appName = name ?? config.name ?? "westmarch", meta = { get: index.getMeta, set: index.setMeta };
             // The app's public base: its own origin, or the one a router in front gives (worker/pool.js, for /apps/<name>/).
             const origin = req.headers.get(ORIGIN_HEADER) ?? url.origin;
-            const info = () => manifest(config, { origin, gateway, name: appName });
+            const info = () => manifest(config, { origin, gateway, name: appName, paywall });
             if (url.pathname === "/api.json") return json(info());
             if (url.pathname === "/view.json") {
                 const s = await index.getMeta("stitch");
@@ -174,8 +195,8 @@ export function indexer({ name, instructions, tools = [] } = {}) {
             if (url.pathname === "/mcp") {
                 if (req.method === "OPTIONS") return new Response(null, { headers: CORS });
                 if (req.method !== "POST") return new Response("POST JSON-RPC here (MCP streamable HTTP)", { status: 405, headers: { allow: "POST" } });
-                let msg;
-                try { msg = await req.json(); } catch { return json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "not JSON" } }, 400); }
+                if (msg === undefined)
+                    try { msg = await req.json(); } catch { return json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "not JSON" } }, 400); }
                 if (Array.isArray(msg)) return json({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "one message per request" } }, 400);
                 const fangorn = fangornOf(env), repos = config.index === "repos", told = instructions ?? config.instructions ?? (repos ? REPOS_INSTRUCTIONS : undefined);
                 const answer = await mcpCall({
@@ -188,7 +209,11 @@ export function indexer({ name, instructions, tools = [] } = {}) {
                     ...(config.publishPerDay && { publish: (token, body) => publish({ fangorn, config, meta, check: checkOf(env) }, token, body), connect: info().connect }),
                     tools,
                 }, msg);
-                return answer ? json(answer) : new Response(null, { status: 202, headers: { "access-control-allow-origin": "*" } });
+                if (!answer) return new Response(null, { status: 202, headers: { "access-control-allow-origin": "*" } });
+                // A failed call (a JSON-RPC error, or a tool's isError) still answers 200, as MCP does, but isn't charged.
+                const res = json(answer);
+                if (answer.error || answer.result?.isError) res.headers.set(NO_CHARGE, "1");
+                return res;
             }
             if (url.pathname === "/publish") {
                 if (req.method === "OPTIONS") return new Response(null, { headers: CORS });
@@ -217,7 +242,12 @@ export function indexer({ name, instructions, tools = [] } = {}) {
             return env.ASSETS ? env.ASSETS.fetch(req) : new Response("not found", { status: 404 });
         },
     };
+    return worker;
 }
+
+/** A paywall's routes as the manifest lists them: "METHOD /path" → { price, network, payTo, description? }. */
+const priceList = (routes) => Object.fromEntries(Object.entries(routes).map(([k, r]) =>
+    [k, { price: r.accepts.price, network: r.accepts.network, payTo: r.accepts.payTo, ...(r.description && { description: r.description }) }]));
 
 /** /publish's check: the app's checker (src/validate.js), built on first use, or null when it checks nothing. */
 const checkOf = (env) => async (record, ctx) => (await checkerOf(env.CONFIG, env.VALIDATOR))?.check(record, ctx) ?? null;

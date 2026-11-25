@@ -281,6 +281,19 @@ components:
                 properties: { check: { type: string }, record: { type: string }, src: { type: string }, with: { type: object } }
         publish: { type: boolean, description: Whether publishing is on }
         mcp: { type: string, format: uri }
+        x402:
+          type: object
+          description: "Present when Config.x402 prices any route (x402 v2). A priced route answers 402 with a PAYMENT-REQUIRED header until paid with a PAYMENT-SIGNATURE header. MCP tools are priced as `POST /mcp/<tool>`. See worker/API.md, Payment."
+          required: [facilitator, routes]
+          properties:
+            facilitator: { type: string, format: uri }
+            routes:
+              type: object
+              description: '"METHOD /path" → its price'
+              additionalProperties:
+                type: object
+                required: [price, network, payTo]
+                properties: { price: { type: string, examples: ["$0.01"] }, network: { type: string, examples: ["eip155:84532"] }, payTo: { $ref: "#/components/schemas/Address" }, description: { type: string } }
         connect:
           type: string
           format: uri
