@@ -34,6 +34,7 @@ import { d1Index, CHANGES_PER_RUN } from "../src/d1.js";
 import { d1Repos } from "../src/repos.js";
 import { publishView } from "../src/view.js";
 import { mcpCall, BASE, REPOS_INSTRUCTIONS } from "./mcp.js";
+import { FORWARDED } from "./linked.js";
 import { publish, FANGORN } from "./publisher.js";
 import { checkerOf, fileOf, gatesOf, listOf } from "../src/validate.js";
 
@@ -181,6 +182,7 @@ export function indexer({ name, instructions, tools = [] } = {}) {
                 const answer = await mcpCall({
                     index, fangorn, gateway, env, origin,
                     auth: req.headers.get("authorization")?.match(/^Bearer\s+(\S+)/i)?.[1],
+                    forwarded: req.headers.has(FORWARDED),
                     query: async (q) => (await encode(env, QUERY)([q]))[0],
                     name: appName,
                     instructions: typeof told === "function" ? told(gateway) : told?.replaceAll("{gateway}", gateway),
