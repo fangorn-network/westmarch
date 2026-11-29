@@ -425,11 +425,17 @@ At most 5 MB decoded. Its CID is set as `payload.src`, overwriting any given one
 | `GET` | `/_pool/apps/<name>` | Its [`AppStatus`](#appstatus) |
 | `POST` | `/_pool/apps/<name>/pause` | Stop its runs; it keeps serving what it has → its [`AppStatus`](#appstatus) |
 | `POST` | `/_pool/apps/<name>/resume` | Run again now, from its saved stitch → its [`AppStatus`](#appstatus) |
+| `POST` | `/_pool/apps/<name>/run` | Run now unless paused (after a publish, so it's indexed in seconds) → its [`AppStatus`](#appstatus) |
 | `DELETE` | `/_pool/apps/<name>` | Remove it: hostname, runs, index and gas key → `{ "removed": "<name>" }`. Drain its wallet first |
+| `PUT` | `/_pool/dedicated/<name>` | List a Worker of its own here: `{ url, follow \| repos, publishers?, network?, publishPerDay?, owner? }`. The pool doesn't run it; routes find it |
+| `GET`, `DELETE` | `/_pool/dedicated/<name>` | Its entry, or remove it |
+| `GET` | `/_pool/routes?publisher=0x…&repo=<name>` | `{ routes: [{ name, runtime, url, path?, network, publishPerDay, owner }] }`: the apps, pooled or dedicated and not paused, that follow that publisher's repo and publish |
 
 - **Auth.** Every `/_pool` route takes `Authorization: Bearer <ADMIN_TOKEN>`, else `401`.
+- **Owners.** With `x-westmarch-owner: 0x…` as well (a front end acting for a person), `/_pool/apps` is only that owner's: the list is theirs, a new app becomes theirs, and any other app is `404`. `APPS_PER_OWNER` (default 3) caps how many they have (`409` past it). Without the header, an operator sees and changes every app, and an update keeps an app's owner.
+- **Hostnames.** `PUT …?hostname=none` makes none: the app is reached only by path (through a front end).
 - **Names.** Lowercase letters, digits and dashes, up to 58, and not reserved (`pool`, `www`, `registry`, …). Else `400`.
-- **Config.** A [`Config`](#config), minus `rules`, `index` and `x402`, which the pool doesn't run. Schemas must be inline JSON Schema. Following `*` is the registry's job. A config the pool won't take is a `400` saying why. `name` defaults to the app's name.
+- **Config.** A [`Config`](#config), minus `rules` and `index`, which the pool doesn't run. `x402` is checked (every route needs a price, a `payTo` and a network). Schemas must be inline JSON Schema. Following `*` is the registry's job. A config the pool won't take is a `400` saying why. `name` defaults to the app's name.
 - **Errors.** An unknown app is `404`. Every error body is an [`Error`](#error).
 - **Path routing.** An app reached by path is told its public base in the `x-westmarch-origin` header, so its [`Manifest`](#manifest) URLs carry the path. The pool sets that header itself and drops any a client sends.
 
@@ -450,13 +456,15 @@ At most 5 MB decoded. Its CID is set as `payload.src`, overwriting any given one
 | `embedCache` | object \| null | yes | `{ hits, misses, written }` in the shared cache over its runs, or null without one. `misses` counts rows looked up, embedded or not yet |
 | `lastRun` | string \| null | yes | When its last run ended (ISO 8601) |
 | `lastError` | string \| null | yes | Why the last run failed, or null |
+| `gas` | object \| null | yes | The last top-up: `{ funded: txHash }`, `{ ok: balance }`, `{ skipped }` or `{ error }`, with `at`. Null for an app that doesn't publish |
+| `owner` | string \| null | yes | Its owner's address, or null for an operator's app |
 
 ### Fleet
 
 | Field | Type | Required | Description |
 |---|---|---|---|
-| `apps` | object[] | yes | Each app's [`AppStatus`](#appstatus) without `config`, plus `created` (ISO 8601) and `follow` (its patterns) |
-| `embedCache` | object \| null | yes | `{ n }`: vectors in the shared cache, or null without one |
+| `apps` | object[] | yes | Each app's [`AppStatus`](#appstatus) without `config`, plus `created` (ISO 8601), `runtime` (`pool`) and `follow` (its patterns); and each listed Worker of its own: `{ name, runtime: "dedicated", url, owner, network, publishPerDay, … }` |
+| `embedCache` | object \| null | for an operator | `{ n }`: vectors in the shared cache, or null without one |
 
 ---
 

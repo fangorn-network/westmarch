@@ -13,5 +13,5 @@
   },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["App", "Directory", "Embeds"] }],
   "alias": { "@huggingface/transformers": "./node_modules/@fangorn-network/westmarch/worker/no-model.js" },
-  "vars": { "POOL_ZONE": "fangorn.network", "POOL_SERVICE": "westmarch-pool", "CF_ACCOUNT_ID": "<account id>" }
+  "vars": { "POOL_ZONE": "fangorn.network", "POOL_SERVICE": "westmarch-pool", "CF_ACCOUNT_ID": "<account id>", "APPS_PER_OWNER": "3" }
 }

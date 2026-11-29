@@ -42,15 +42,17 @@ export const BASE = {
     },
     get: {
         name: "get",
-        description: "One record's current version, read live from Fangorn. When its payload has a src (a file in storage), `url` is where to fetch it.",
+        description: "One record's current version, read live from Fangorn, with its provenance: publisher, repo, cid, and `head` (the repo's commit on chain when it was read: the record is in it). When its payload has a src (a file in storage), `url` is where to fetch it.",
         inputSchema: { type: "object", required: ["publisher", "repo", "id"], properties: {
             publisher: { type: "string", description: "The publisher's 0x address" },
             repo: { type: "string" },
             id: { type: "string" },
         } },
         async run(a, { fangorn, gateway, index }) {
-            const record = await fangorn.engine.readRecord(a.publisher, a.repo, a.id);
-            if (!record) throw new Error(`no record ${a.publisher}/${a.repo}/${a.id}`);
+            const [found, head] = await Promise.all([fangorn.engine.readRecord(a.publisher, a.repo, a.id), fangorn.engine.resolveHeadCommit(a.publisher, a.repo).catch(() => null)]);
+            if (!found) throw new Error(`no record ${a.publisher}/${a.repo}/${a.id}`);
+            // ponytail: two reads of the head, so a commit landing between them can make `head` one newer than the record's
+            const record = { publisher: String(a.publisher).toLowerCase(), repo: a.repo, ...found, ...(head && { head: head.toString() }) };
             // An app that checks what it serves serves this version only once it passed (or the index hasn't caught up to it).
             if (index?.allows && !(await index.allows(a.publisher, a.repo, a.id, record.cid)))
                 throw new Error(`${a.publisher}/${a.repo}/${a.id} isn't served here: this app hasn't checked that version yet, or refused it (see /view.json's refused)`);

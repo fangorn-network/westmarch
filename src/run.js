@@ -2,6 +2,7 @@
 // The local runner: follows a config's repos into a SQLite index, live.
 //
 //   node src/run.js app.json [--once]
+//   westmarch apps …                 the apps control plane (src/apps-cli.js)
 //
 // app.json: { "publishers": ["0x…"], "repos": ["shop"], "db": "index.db", "network": "baseSepolia" }
 // (optional: fromBlock, rpcUrl, gateway, deployment, view, publishView). Leave out "publishers" to follow those
@@ -73,6 +74,10 @@ export const isMain = (url) => process.argv[1] && url === pathToFileURL(realpath
 
 if (isMain(import.meta.url)) {
     const [file, ...flags] = process.argv.slice(2);
+    if (file === "apps") {
+        try { await (await import("./apps-cli.js")).main(flags); process.exit(0); }
+        catch (e) { console.error(e.message); process.exit(1); }
+    }
     if (!file) { console.error("usage: run.js app.json [--once]"); process.exit(2); }
     const config = readConfig(file);
     const once = flags.includes("--once");

@@ -287,3 +287,74 @@ test("hostnames: made on the pool Worker for a new app, never taken from another
     await call(env, "DELETE", "/_pool/apps/audius-test", undefined, ADMIN_TOKEN, { cf });
     expect(fake.held).toEqual([{ id: "old", hostname: "audius-test.pool.test", service: "audius-test" }]); // only the pool's went
 });
+
+const ALICE = "0x00000000000000000000000000000000000a11ce", BOB = "0x0000000000000000000000000000000000000b0b";
+const asOwner = (env, owner, method, path, body) => pool.fetch(new Request(`https://pool.workers.dev${path}`, {
+    method, headers: { authorization: `Bearer ${ADMIN_TOKEN}`, "x-westmarch-owner": owner, "content-type": "application/json" }, ...(body && { body: JSON.stringify(body) }),
+}), env);
+
+test("owners: a front end acting for a person sees and changes only their apps, up to APPS_PER_OWNER", async () => {
+    const env = { ...poolEnv(), APPS_PER_OWNER: "2" };
+    expect(await (await asOwner(env, ALICE, "PUT", "/_pool/apps/alice-shop", { repos: ["shop"] })).json()).toMatchObject({ name: "alice-shop", owner: ALICE });
+    await call(env, "PUT", "/_pool/apps/ops-app", { repos: ["shop"] }); // an operator's: no owner
+    expect((await asOwner(env, ALICE, "PUT", "/_pool/apps/x", { repos: ["shop"] })).status).toBe(200);
+    expect((await (await asOwner(env, ALICE, "GET", "/_pool/apps")).json()).apps.map((a) => a.name)).toEqual(["alice-shop", "x"]);
+    expect((await asOwner(env, ALICE, "PUT", "/_pool/apps/third", { repos: ["shop"] })).status).toBe(409); // the cap
+    // bob can't see, change, pause or remove alice's, nor the operator's
+    for (const [m, p] of [["GET", "/_pool/apps/alice-shop"], ["PUT", "/_pool/apps/alice-shop"], ["POST", "/_pool/apps/alice-shop/pause"], ["DELETE", "/_pool/apps/alice-shop"], ["PUT", "/_pool/apps/ops-app"]])
+        expect((await asOwner(env, BOB, m, p, m === "PUT" ? { repos: ["blog"] } : undefined)).status).toBe(404);
+    expect((await (await asOwner(env, BOB, "GET", "/_pool/apps")).json()).apps).toEqual([]);
+    // the operator sees everyone's, with owners
+    expect((await (await call(env, "GET", "/_pool/apps")).json()).apps.map((a) => [a.name, a.owner])).toEqual([["alice-shop", ALICE], ["ops-app", null], ["x", ALICE]]);
+    expect((await asOwner(env, "nope", "GET", "/_pool/apps")).status).toBe(400);
+    // an update by the operator keeps the owner
+    await call(env, "PUT", "/_pool/apps/alice-shop", { repos: ["blog"] });
+    expect(await (await asOwner(env, ALICE, "DELETE", "/_pool/apps/alice-shop")).json()).toEqual({ removed: "alice-shop" });
+});
+
+test("routes: the pooled and dedicated apps that follow a publisher's repo and publish, minus paused ones", async () => {
+    const env = poolEnv();
+    await asOwner(env, ALICE, "PUT", "/_pool/apps/u-alice", { follow: [`${ALICE}/*`], publishPerDay: 100 });
+    await call(env, "PUT", "/_pool/apps/readonly", { follow: [`${ALICE}/notes`] }); // follows, but doesn't publish
+    await call(env, "PUT", "/_pool/apps/logs", { repos: ["lb-*"], publishPerDay: 5000 });
+    expect((await call(env, "PUT", "/_pool/dedicated/watchroom", { url: "nope", repos: ["x"] })).status).toBe(400);
+    expect(await (await call(env, "PUT", "/_pool/dedicated/watchroom", { url: "https://watchroom-sepolia.fangorn.network/", follow: [`${BOB}/watchroom`], publishPerDay: 10 })).json())
+        .toMatchObject({ runtime: "dedicated", url: "https://watchroom-sepolia.fangorn.network" });
+    const routesFor = async (publisher, repo) => (await (await call(env, "GET", `/_pool/routes?publisher=${publisher}&repo=${repo}`)).json()).routes.map((r) => [r.name, r.runtime, r.path ?? r.url]);
+
+    expect(await routesFor(ALICE, "notes")).toEqual([["u-alice", "pool", "/apps/u-alice"]]);
+    expect(await routesFor(ALICE, "lb-alerts")).toEqual([["logs", "pool", "/apps/logs"], ["u-alice", "pool", "/apps/u-alice"]]);
+    expect(await routesFor(BOB, "watchroom")).toEqual([["watchroom", "dedicated", "https://watchroom-sepolia.fangorn.network"]]);
+    expect(await routesFor(BOB, "notes")).toEqual([]);
+    await call(env, "POST", "/_pool/apps/u-alice/pause");
+    expect(await routesFor(ALICE, "notes")).toEqual([]);
+    expect((await call(env, "GET", "/_pool/routes?publisher=x&repo=y")).status).toBe(400);
+    expect((await call(env, "PUT", "/_pool/apps/watchroom", { repos: ["x"] })).status).toBe(409); // a dedicated name
+    expect((await call(env, "GET", "/_pool/routes?publisher=x&repo=y", undefined, "wrong")).status).toBe(401);
+});
+
+test("run sets the alarm to now; gas: a new publishing app is topped up, a read-only one never", async () => {
+    const env = poolEnv(), sent = [], balances = new Map();
+    env.GAS_CLIENTS = () => ({ balance: async (a) => balances.get(a) ?? 0n, send: async (to, v) => { sent.push([to, v]); balances.set(to, v); return "0xtx"; } });
+
+    const ro = await (await call(env, "PUT", "/_pool/apps/ro", { repos: ["shop"] })).json();
+    expect(ro.gas).toBeNull();
+    const pub = await (await call(env, "PUT", "/_pool/apps/pub", { repos: ["shop"], publishPerDay: 10 })).json();
+    expect(pub.gas).toEqual({ funded: "0xtx" });
+    expect(sent).toEqual([[pub.wallet, 1_000_000_000_000_000n]]);
+    expect((await (await call(env, "GET", "/_pool/apps/pub")).json()).gas).toMatchObject({ funded: "0xtx", at: expect.any(String) });
+    // funded enough: a second top-up is a no-op
+    expect(await (await env.APPS.instance("pub")).fund()).toMatchObject({ ok: expect.any(String) });
+
+    const app = await env.APPS.instance("pub");
+    await app.ctx.storage.setAlarm(Date.now() + 60_000);
+    expect(await (await call(env, "POST", "/_pool/apps/pub/run")).json()).toMatchObject({ name: "pub" });
+    expect(await app.ctx.storage.getAlarm()).toBeLessThanOrEqual(Date.now());
+});
+
+test("x402 in the pool: configOf takes it, and checks every route has a price, payTo and network", async () => {
+    expect(() => configOf("shop", { repos: ["shop"], x402: { routes: {} } })).toThrow(/x402/);
+    expect(() => configOf("shop", { repos: ["shop"], x402: { routes: { "GET /search": "$0.01" } } })).toThrow(/payTo/);
+    expect(() => configOf("shop", { repos: ["shop"], x402: { payTo: ALICE, routes: { "search": "$0.01" } } })).toThrow(/METHOD/);
+    expect(configOf("shop", { repos: ["shop"], x402: { payTo: ALICE, network: "eip155:8453", routes: { "GET /search": "$0.01" } } }).x402.network).toBe("eip155:8453");
+});

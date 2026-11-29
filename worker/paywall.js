@@ -125,11 +125,18 @@ export function paywallOf(x402, network, { facilitator } = {}) {
     };
 }
 
-// One paywall per isolate per CONFIG.x402: initialize() asks the facilitator what it supports, once.
-let cached;
-/** The Worker's paywall for this env, built once per isolate (rebuilt if CONFIG.x402 changes), or null. */
+// Paywalls per isolate, one per CONFIG.x402 (initialize() asks the facilitator what it supports, once each). A pool
+// isolate serves many apps, so several are kept: the most recently used MAX_PAYWALLS.
+const MAX_PAYWALLS = 32;
+const cached = new Map();
+/** The Worker's paywall for this env, built once per isolate per CONFIG.x402 and network, or null. */
 export function paywallFor(env, network) {
-    const key = JSON.stringify(env.CONFIG.x402 ?? null) + network;
-    if (cached?.key !== key) cached = { key, paywall: paywallOf(env.CONFIG.x402, network) };
-    return cached.paywall;
+    if (!env.CONFIG.x402) return null;
+    const key = JSON.stringify(env.CONFIG.x402) + network;
+    let paywall = cached.get(key);
+    if (paywall === undefined) paywall = paywallOf(env.CONFIG.x402, network);
+    cached.delete(key);
+    cached.set(key, paywall);
+    if (cached.size > MAX_PAYWALLS) cached.delete(cached.keys().next().value);
+    return paywall;
 }

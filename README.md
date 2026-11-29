@@ -117,14 +117,27 @@ curl -X PUT    https://<pool>/_pool/apps/my-app -H "$A" -d '{ "follow": ["0x…/
 curl           https://<pool>/_pool/apps -H "$A"                  # every app's status, and the shared cache's size
 curl -X POST   https://<pool>/_pool/apps/my-app/pause -H "$A"     # stop its runs; it keeps serving (…/resume to restart)
 curl -X DELETE https://<pool>/_pool/apps/my-app -H "$A"           # gone, with its hostname, index and key
+curl -X POST   https://<pool>/_pool/apps/my-app/run -H "$A"       # run now (after a publish), not on the next alarm
+curl "https://<pool>/_pool/routes?publisher=0x…&repo=notes" -H "$A"  # which apps (pooled or dedicated) take a publish there
+curl -X PUT    https://<pool>/_pool/dedicated/watchroom -H "$A" -d '{ "url": "https://watchroom.fangorn.network", "follow": ["0x…/watchroom"], "publishPerDay": 10 }'
 curl https://my-app.fangorn.network/search?q=table                # or https://<pool>/apps/my-app/search?q=table
 ```
+
+The pool is the source of truth for its apps (its `Directory` keeps each one's owner, and what routing a publish needs). The same API, from a terminal or code:
+
+```sh
+westmarch apps put my-app config.json --api https://<pool>/_pool --token $ADMIN_TOKEN       # an operator
+westmarch apps list --api https://fangorn.network/api --token $FANGORN_TOKEN               # a person, through a front end
+```
+
+`src/control.js` is the client (`apps({ api, token, owner? })`). A front end that serves people (fangorn.network) calls the pool with `ADMIN_TOKEN` and `x-westmarch-owner: 0x…`: then the pool shows and changes only that owner's apps, makes new ones theirs, and caps them at `APPS_PER_OWNER`. Prices, tiers and how much gas a person may use are the front end's to decide.
 
 The admin API is in [worker/API.md#the-pool](worker/API.md#the-pool).
 
 - **Hostnames.** With `CF_API_TOKEN` set, each new app gets `<name>.<POOL_ZONE>` as a Workers Custom Domain on the pool ([worker/domains.js](worker/domains.js)). That costs nothing: a first-level name needs no extra certificate. A hostname another Worker already serves is refused, never moved. Without the token, or for a refused name, the app is served by path, and its `/api.json` gives URLs under that path.
 - **Shared embeddings.** With the `EMBEDS` binding, a vector made once for a text is reused by every app that embeds the same text with the same model ([worker/embeds.js](worker/embeds.js)). It's one Durable Object's SQLite, not KV: a KV write costs five times as much, and the free plan allows 1,000 a day. Cache hits don't count against a run's budget of 100 embeddings, so an app following repos another app already indexed catches up much faster.
-- **Config** is the same as the per-app Worker's, minus what needs a deploy of its own: `rules` (check code; inline schemas work), `index: "repos"` (the registry stays its own Worker) and `x402`.
+- **Config** is the same as the per-app Worker's, minus what needs a deploy of its own: `rules` (check code; inline schemas work) and `index: "repos"` (the registry stays its own Worker). `x402` works: each app's priced routes are paid for as on a Worker of its own ([worker/paywall.js](worker/paywall.js)).
+- **Gas.** An app that publishes (`publishPerDay` or `publishView`) gets its wallet topped up from `FUNDER_KEY` (Base Sepolia) or `FUNDER_KEY_BASE` (Base): when it's made, and on its runs (at most every `GAS_EVERY` ms, 15 minutes) when it's under `GAS_MIN` ether (0.0005), by `GAS_TOPUP` (0.001). Its status says what happened last.
 - **Cost.** An idle app still runs every minute: about 43k alarms a month, with a few rows written and a second or two of Durable Object time each. That, not storage or embedding, is most of what an app costs, and on the free plan it's what limits how many apps fit.
 
 Deploy it: copy [worker/pool.wrangler.example.json](worker/pool.wrangler.example.json) into a project that depends on westmarch, set `POOL_SERVICE` to the Worker's name and `CF_ACCOUNT_ID` to its account, then:
@@ -133,6 +146,7 @@ Deploy it: copy [worker/pool.wrangler.example.json](worker/pool.wrangler.example
 openssl rand -hex 32 | wrangler secret put MASTER_KEY     # seals each app's gas key; losing it loses every app's wallet
 openssl rand -hex 32 | wrangler secret put ADMIN_TOKEN
 wrangler secret put CF_API_TOKEN                          # optional, for hostnames: Workers Scripts edit, Zone read, DNS edit, Workers Routes edit
+wrangler secret put FUNDER_KEY                            # optional, tops up publishing apps' gas on Base Sepolia (FUNDER_KEY_BASE: Base)
 wrangler deploy
 ```
 

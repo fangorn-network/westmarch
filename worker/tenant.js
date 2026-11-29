@@ -5,6 +5,7 @@ import { SupportedNetworks } from "@fangorn-network/sdk";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { allRules } from "../src/validate.js";
 import { ORIGIN_HEADER } from "./index.js";
+import { routesOf } from "./paywall.js";
 
 /** How often each app runs its update (worker/pool.js): the per-app Worker's cron interval. */
 export const RUN_EVERY = 60_000;
@@ -14,13 +15,15 @@ export const NAME = /^[a-z0-9](?:[a-z0-9-]{0,56}[a-z0-9])?$/;
 /** Names no app gets: hostnames the zone uses for other things, and the pool's own. */
 export const RESERVED = new Set(["pool", "www", "api", "app", "docs", "mcp", "registry", "registry-sepolia", "ipfs", "ipfs-test", "mail", "admin", "status"]);
 
-const FIELDS = new Set(["name", "network", "follow", "repos", "publishers", "instructions", "types", "schema", "publishView", "publishPerDay", "grantPerDay"]);
+const FIELDS = new Set(["name", "network", "follow", "repos", "publishers", "instructions", "types", "schema", "publishView", "publishPerDay", "grantPerDay", "x402"]);
 
 /**
  * An app's config as the pool takes it, or throws saying why not. What the pool doesn't run yet:
  *  - `rules` (check code): a shared pool can't build each app's validator Worker. Schemas are fine, inline.
  *  - `index: "repos"`: the registry stays its own Worker; it's the pool's one chain reader.
- *  - `x402`, ASSETS and custom MCP tools: per-deploy things.
+ *  - ASSETS and custom MCP tools: per-deploy things.
+ * `x402` (worker/paywall.js) is checked here: every route needs a price, a payTo and a network (its own, x402's, or
+ * the app's chain).
  * `name` defaults to the app's name in the pool.
  */
 export function configOf(name, input) {
@@ -39,6 +42,11 @@ export function configOf(name, input) {
     const inline = (s, what) => { if (s != null && (typeof s !== "object" || Array.isArray(s))) throw new Error(`config: ${what} schema must be inline JSON Schema`); };
     inline(input.schema, "the app's");
     for (const [t, e] of Object.entries(input.types ?? {})) if (typeof e === "object") inline(e?.schema, `type ${t}'s`);
+    if (input.x402 != null) {
+        if (typeof input.x402 !== "object" || Array.isArray(input.x402) || !Object.keys(input.x402.routes ?? {}).length)
+            throw new Error("config: x402 is { payTo, network?, facilitator?, routes: { \"METHOD /path\": price } }");
+        try { routesOf(input.x402, `eip155:${SupportedNetworks[net].chain.id}`); } catch (e) { throw new Error(`config: ${e.message}`); }
+    }
     return { ...input, name: input.name ?? name, network: net };
 }
 
