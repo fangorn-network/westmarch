@@ -1,5 +1,9 @@
 {
   "mcpServers": {
-    "fangorn": { "type": "http", "url": "https://fangorn.network/mcp" }
+    "fangorn": {
+      "type": "http",
+      "url": "https://fangorn.network/mcp",
+      "headers": { "Authorization": "Bearer ${FANGORN_TOKEN:-}" }
+    }
   }
 }

@@ -1,7 +1,7 @@
 {
   "name": "fangorn-index",
-  "version": "1.2.0",
-  "description": "Find what's published on Fangorn and read it: Fangorn's global index (fangorn.network/mcp) by default, and any index someone else runs, to search inside their repos. No install, no keys.",
+  "version": "1.3.0",
+  "description": "Find what's published on Fangorn, read it, and publish into your own repos: Fangorn's global index (fangorn.network/mcp) by default, and any index someone else runs. Searching needs no keys; publishing needs your Fangorn token (FANGORN_TOKEN).",
   "author": {
     "name": "driemworks"
   }
