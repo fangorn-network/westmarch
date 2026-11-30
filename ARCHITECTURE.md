@@ -85,10 +85,10 @@ They are free, rate-limited, and a single point of failure for every index.
 | Deployment | Hostname | Code | Bindings | Runs | Est. cost |
 |---|---|---|---|---|---|
 | **fangorn-website** (portal) | `fangorn.network` | websites `fangorn/worker/index.js` + static site `dist/` | ASSETS; KV `GRANTS`, `DEPLOYS`; DO `METER` (class `Meter`); service `POOL` → westmarch-pool | per request | ≈ $0.30 per M requests beyond 10 M; KV writes $5 per M (≈3 per publish); Meter DO $0.15 per M requests (≈4 per publish) |
-| **westmarch-pool** | `<app>.fangorn.network` (Custom Domain per app), `<pool>/apps/<app>/…`, and `fangorn.network/apps/<app>/…` (proxied by the portal) | westmarch `worker/pool.js` (deployed from `ops/pool/wrangler.json`) | DO `APPS` (class `App`), `DIRECTORY`, `EMBEDS`; AI | one alarm per app per minute + requests | ≈ $0.05–0.15 per app per month idle; the plan's DO allowance (400k GB-s) covers roughly the first 50–70 idle apps |
-| **registry-sepolia** (dedicated) | `registry-sepolia.fangorn.network` | westmarch `worker/index.js`, `CONFIG.index: "repos"`, `follow: ["*"]` | D1; AI; cron `* * * * *` | every minute | ≈ $0–1 per month (cron CPU within the plan; D1 rows) |
-| **other dedicated apps** (e.g. `watchroom-sepolia`) | `<name>[-sepolia].fangorn.network` | westmarch `worker/index.js` via `worker/deploy.sh` | D1; AI; cron; optional service `VALIDATOR` → `<name>-validator` | every minute | ≈ $0–0.25 per app per month beyond the plan |
-| **`<name>-validator`** | none (service binding only) | westmarch `worker/validator.js` output | — | per checked record | per request |
+| **westmarch-pool** | `<app>.fangorn.network` (Custom Domain per app), `<pool>/apps/<app>/…`, and `fangorn.network/apps/<app>/…` (proxied by the portal) | westmarch `src/pool/index.js` (deployed from `ops/pool/wrangler.json`) | DO `APPS` (class `App`), `DIRECTORY`, `EMBEDS`; AI | one alarm per app per minute + requests | ≈ $0.05–0.15 per app per month idle; the plan's DO allowance (400k GB-s) covers roughly the first 50–70 idle apps |
+| **registry-sepolia** (dedicated) | `registry-sepolia.fangorn.network` | westmarch `src/indexer/index.js`, `CONFIG.index: "repos"`, `follow: ["*"]` | D1; AI; cron `* * * * *` | every minute | ≈ $0–1 per month (cron CPU within the plan; D1 rows) |
+| **other dedicated apps** (e.g. `watchroom-sepolia`) | `<name>[-sepolia].fangorn.network` | westmarch `src/indexer/index.js` via `deploy/deploy.sh` | D1; AI; cron; optional service `VALIDATOR` → `<name>-validator` | every minute | ≈ $0–0.25 per app per month beyond the plan |
+| **`<name>-validator`** | none (service binding only) | westmarch `src/indexer/validator.js` output | — | per checked record | per request |
 | **storage worker** | `base-sepolia.storage-worker.fangorn.network`, `arbitrum-sepolia.…` | not in this repository | holds the Pinata credentials | per upload | Workers requests + Pinata plan |
 | **IPFS gateway** | `ipfs-test.fangorn.network` | not in this repository (Cloudflare-fronted) | — | per read | Workers/bandwidth + Pinata plan |
 | **docs** | `docs.fangorn.network` | websites `docs.fangorn.network` (Docusaurus) | ASSETS | static | ≈ $0 |
@@ -133,7 +133,7 @@ $0 for records already in the shared cache.
 | Package / tool | Where it runs | What it does |
 |---|---|---|
 | `@fangorn-network/sdk` (+ `fangorn` CLI) | anywhere | builds commits, signs Updates, reads heads and records, uploads through the storage worker or Pinata, stitches. CLI config: `~/.fangorn/config.json` |
-| `@fangorn-network/westmarch` | Worker, Durable Object, or a local process | the index (`worker/index.js`), the pool (`worker/pool.js`), the local runner (`src/run.js`: SQLite + a local embedding model, no servers), the control-plane client and CLI (`src/control.js`, `westmarch apps`), a local sandbox chain (`src/sandbox.js`) |
+| `@fangorn-network/westmarch` | Worker, Durable Object, or a local process | the indexer Worker (`src/indexer/`, wrangler `main` `src/indexer/main.js`), the pool Worker (`src/pool/`), the local runner (`src/node/run.js`: SQLite + a local embedding model, no servers), the control-plane client and CLI (`src/node/apps.js`, `westmarch apps`), a local sandbox chain (`src/node/sandbox.js`). Modules: `core/` (protocol, runtime-free), `search/` (D1, SQLite, repos index), `embed/`, `indexer/`, `pool/`, `node/`; dedicated deploys from `deploy/`. Module map: README "Layout" |
 | logbook (`apps/logbook`) | the customer's machine | queues records, flushes `POST <app or fangorn.network>/publish { commits }` every window |
 | Claude Code plugins (marketplace `fangorn`, in this repo) | the user's agent | `fangorn-index` (MCP server `https://fangorn.network/mcp`, sends `Authorization: Bearer ${FANGORN_TOKEN}`, plus a skill); `fangorn-builder` (a skill for building apps) |
 
@@ -215,7 +215,7 @@ portal is down, publishing is down everywhere. Search and reads keep working.
 
 `<name>` is the app's name in the pool: `<name>-sepolia` on Base Sepolia, `<name>` on Base.
 
-### 5.2 Every index (pooled or dedicated): `worker/API.md`, `worker/openapi.yaml`
+### 5.2 Every index (pooled or dedicated): `docs/API.md`, `docs/openapi.yaml`
 
 | Method | Path | Auth | Does |
 |---|---|---|---|
@@ -437,7 +437,7 @@ person ──► fangorn.network /api/apps  (Fangorn token or Privy)
                     Directory: owner, runtime, url, meta
                     Custom Domain <name>.fangorn.network (with CF_API_TOKEN)
 operator ──► POOL /_pool/*  (ADMIN_TOKEN)   or   westmarch apps --api <pool>/_pool
-dedicated ──► worker/deploy.sh (Worker + D1 + cron + key) from the ops repo; listed via PUT /_pool/dedicated/<name>
+dedicated ──► deploy/deploy.sh (Worker + D1 + cron + key) from the ops repo; listed via PUT /_pool/dedicated/<name>
 ```
 
 **Limits:**
@@ -550,7 +550,7 @@ is never taken. Without `CF_API_TOKEN` in the pool, apps are reachable only by p
 
 ### An app's `CONFIG`
 
-`worker/API.md` → Config. Fields: `follow` | `repos` (+ `publishers`), `network`, `name`, `instructions`, `types`,
+`docs/API.md` → Config. Fields: `follow` | `repos` (+ `publishers`), `network`, `name`, `instructions`, `types`,
 `schema`, `rules`, `index`, `publishView`, `publishPerDay`, `grantPerDay`, `x402`.
 
 ---
@@ -647,6 +647,7 @@ environment).
 | `/_pool/health`, `FANGORN_URL` (environment-aware pools) | westmarch `feat/commerce` | no |
 | environments: manifests, `deploy.mjs`, `verify.mjs`, `promote.mjs`, `infra.yaml`, `verify.yaml` | ops `feat/environments` | no (no environment deployed through it yet) |
 | `/api/health`, `REGISTRY_URL`, the site's dependencies all declared | websites `feat/global-publish` | no |
+| module layout (`src/core`, `search`, `embed`, `indexer`, `pool`, `node`; `deploy/`, `docs/`, `plugins/`) | westmarch `refactor/modules` (on `feat/commerce`) | no |
 | linked indexes (`tools`, `call`) | westmarch `feat/linked-mcp` | no |
 | Fangorn tokens, `/api/publish`, Meter, unified MCP tools, `/api/plan`, splits, `/api/apps` on the pool, account and deploy pages | websites `feat/global-publish` (on `feat/self-serve`) | no |
 | `/api/deploy` (x402 v1, ops PR) | websites `feat/self-serve` | no |
@@ -662,7 +663,7 @@ environment).
 - The pool's `/view.json` is not edge-cached.
 
 **Tests:**
-- westmarch: `npx vitest run`
+- westmarch: `npx vitest run` (`src/core/multicall.test.js` needs `npm run sandbox` running)
 - portal: `npm test` in `websites/fangorn`
 - cross-repo end to end: `~/fangorn/e2e` (`npx vitest run`). It covers routing, the Meter, x402, indexing and
   provenance. It uses the SDK's in-memory network in place of the chain and storage, a local key in place of Privy,

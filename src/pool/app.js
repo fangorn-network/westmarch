@@ -1,0 +1,133 @@
+// One app in the pool: a Durable Object holding its config, sealed gas key and SQLite index. It serves the indexer's
+// routes (src/indexer/) over that index, and runs the indexer's `update` on an alarm every RUN_EVERY ms instead of a cron.
+
+import { DurableObject } from "cloudflare:workers";
+import { indexer, update } from "../indexer/index.js";
+import { SCHEMA } from "../search/d1.js";
+import { d1OfSql } from "./sql.js";
+import { embedCache } from "./embeds.js";
+import { appEnv, configOf, newKey, openKey, RUN_EVERY } from "./tenant.js";
+import { gasStation, publishes } from "./control.js";
+
+const GAS_EVERY = 15 * 60_000;
+
+const routes = indexer();
+const json = (v, status = 200) => new Response(JSON.stringify(v), { status, headers: { "content-type": "application/json", "access-control-allow-origin": "*" } });
+/** The pool's shared embedding cache (embeds.js), when it's bound. */
+export const embedsOf = (env) => env.EMBEDS?.get(env.EMBEDS.idFromName("embeds"));
+
+/** One app: its config, sealed gas key and index, its routes, and its update on an alarm. */
+export class App extends DurableObject {
+    constructor(ctx, env) {
+        super(ctx, env);
+        this.db = d1OfSql(ctx.storage);
+        /** For tests: options src/indexer/index.js's update takes (a fangorn client, step sizes). */
+        this.runOpts = undefined;
+        ctx.blockConcurrencyWhile(async () => { ctx.storage.sql.exec(SCHEMA); });
+    }
+
+    /** The env index.js runs this app with, or null when it isn't configured. */
+    async appEnv() {
+        const [config, sealed] = await Promise.all([this.ctx.storage.get("config"), this.ctx.storage.get("key")]);
+        if (!config) return null;
+        const store = embedsOf(this.env);
+        return appEnv(this.env, { config, db: this.db, key: await openKey(this.env.MASTER_KEY, sealed), embedCache: store && ((o) => embedCache(store, o)) });
+    }
+
+    /** Create or update. A new app gets a gas key and its first run now; a changed config re-indexes on the next run. */
+    async configure(name, input) {
+        const config = configOf(name, input);
+        this.ctx.storage.sql.exec(SCHEMA); // again after a remove: deleteAll drops the tables
+        if (!(await this.ctx.storage.get("key"))) {
+            const { address, sealed } = await newKey(this.env.MASTER_KEY);
+            await this.ctx.storage.put({ key: sealed, address });
+        }
+        await this.ctx.storage.put({ name, config });
+        if (!(await this.ctx.storage.get("paused")) && (await this.ctx.storage.getAlarm()) == null) await this.ctx.storage.setAlarm(Date.now());
+        return this.status();
+    }
+
+    /** Tops up its gas wallet if it publishes and it's low (src/pool/control.js). Never throws: the outcome is kept. */
+    async fund() {
+        const [config, address] = await Promise.all([this.ctx.storage.get("config"), this.ctx.storage.get("address")]);
+        if (!config || !publishes(config)) return null;
+        let gas;
+        try { gas = await gasStation(this.env, this.env.GAS_CLIENTS) /* GAS_CLIENTS: tests only */.topUp(address, config.network); }
+        catch (e) { gas = { error: String(e?.message ?? e) }; }
+        await this.ctx.storage.put("gas", { ...gas, at: Date.now() });
+        return gas;
+    }
+
+    /** Runs now, unless paused. */
+    async run() {
+        if (!(await this.ctx.storage.get("config"))) return null;
+        if (!(await this.ctx.storage.get("paused"))) await this.ctx.storage.setAlarm(Date.now());
+        return this.status();
+    }
+
+    async setHostname(hostname) { hostname ? await this.ctx.storage.put("hostname", hostname) : await this.ctx.storage.delete("hostname"); }
+
+    /** Stops its runs. It keeps serving what it has. */
+    async pause() {
+        if (!(await this.ctx.storage.get("config"))) return null;
+        await this.ctx.storage.put("paused", true);
+        await this.ctx.storage.deleteAlarm();
+        return this.status();
+    }
+
+    /** Runs again now, from the saved stitch. */
+    async resume() {
+        if (!(await this.ctx.storage.get("config"))) return null;
+        await this.ctx.storage.delete("paused");
+        await this.ctx.storage.setAlarm(Date.now());
+        return this.status();
+    }
+
+    async status() {
+        const s = await this.ctx.storage.get(["name", "config", "address", "hostname", "paused", "lastRun", "lastError", "gas"]);
+        if (!s.get("config")) return null;
+        const one = (q) => this.ctx.storage.sql.exec(q).toArray()[0];
+        const meta = (k) => JSON.parse(one(`SELECT v FROM meta WHERE k = '${k}'`)?.v ?? "null");
+        const stitch = meta("stitch"), alarm = await this.ctx.storage.getAlarm();
+        return {
+            name: s.get("name"), config: s.get("config"), wallet: s.get("address"), hostname: s.get("hostname") ?? null,
+            paused: Boolean(s.get("paused")), nextRun: alarm ? new Date(alarm).toISOString() : null,
+            stitch: stitch && { root: stitch.root ?? null, block: stitch.t, caughtUp: stitch.caughtUp !== false },
+            records: one("SELECT count(*) AS n FROM records").n, embedded: one("SELECT count(*) AS n FROM records WHERE vec IS NOT NULL").n,
+            embedCache: meta("embedCache"),
+            lastRun: s.get("lastRun") ?? null, lastError: s.get("lastError") ?? null,
+            gas: s.get("gas") ? { ...s.get("gas"), at: new Date(s.get("gas").at).toISOString() } : null,
+        };
+    }
+
+    /** Gone: alarm, config, key and index. Its gas wallet's key goes with it, so drain the wallet first. */
+    async remove() {
+        await this.ctx.storage.deleteAlarm();
+        await this.ctx.storage.deleteAll();
+    }
+
+    async fetch(req) {
+        const env = await this.appEnv();
+        return env ? routes.fetch(req, env) : json({ error: "no such app" }, 404);
+    }
+
+    /** One run of the app's update, then the next alarm. A removed or paused app stops here. */
+    async alarm() {
+        const env = await this.appEnv();
+        if (!env || (await this.ctx.storage.get("paused"))) return;
+        const name = await this.ctx.storage.get("name");
+        try {
+            await update(env, (m) => console.log(`${name}: ${m}`), this.runOpts);
+            await this.ctx.storage.put("lastRun", new Date().toISOString());
+            await this.ctx.storage.delete("lastError");
+            const gas = await this.ctx.storage.get("gas");
+            if (Date.now() - (gas?.at ?? 0) > (Number(this.env.GAS_EVERY) || GAS_EVERY)) await this.fund();
+        } catch (e) {
+            console.error(`${name}: ${e?.stack ?? e}`);
+            await this.ctx.storage.put({ lastRun: new Date().toISOString(), lastError: String(e?.message ?? e) });
+        } finally {
+            // not if it was removed or paused while this run was out
+            if ((await this.ctx.storage.get("config")) && !(await this.ctx.storage.get("paused"))) await this.ctx.storage.setAlarm(Date.now() + RUN_EVERY);
+        }
+    }
+}

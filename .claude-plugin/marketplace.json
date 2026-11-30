@@ -9,13 +9,13 @@
     {
       "name": "fangorn-index",
       "description": "Find what's published on Fangorn and read it: the global index (fangorn.network/mcp) by default, or any index someone runs; the MCP server and the skill that uses it.",
-      "source": "./plugin",
+      "source": "./plugins/fangorn-index",
       "category": "productivity"
     },
     {
       "name": "fangorn-builder",
       "description": "Build an app on Fangorn: model data as records, publish them, follow and search them, let people publish with their own signature, and get listed.",
-      "source": "./plugin-builder",
+      "source": "./plugins/fangorn-builder",
       "category": "development"
     }
   ]

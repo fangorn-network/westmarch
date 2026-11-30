@@ -12,11 +12,11 @@ import { readdirSync, statSync, rmSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { createPublicClient, http } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
-import { client } from "../src/client.js";
-import { run } from "../src/run.js";
-import { localEmbedder } from "../src/embed.js";
-import { patternsOf } from "../src/stitcher.js";
-import { readSandbox } from "../src/sandbox.js";
+import { client } from "../src/node/client.js";
+import { run } from "../src/node/run.js";
+import { localEmbedder } from "../src/embed/local.js";
+import { patternsOf } from "../src/core/stitcher.js";
+import { readSandbox } from "../src/node/sandbox.js";
 
 const SANDBOX = process.env.SANDBOX ?? ".sandbox", REPO = "memory";
 const { deployment, keys } = readSandbox(SANDBOX);
