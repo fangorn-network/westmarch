@@ -129,9 +129,20 @@ The pool is the source of truth for its apps (its `Directory` keeps each one's o
 ```sh
 westmarch apps put my-app config.json --api https://<pool>/_pool --token $ADMIN_TOKEN       # an operator
 westmarch apps list --api https://fangorn.network/api --token $FANGORN_TOKEN               # a person, through a front end
+westmarch apps routes 0x… notes --api https://<pool>/_pool --token $ADMIN_TOKEN            # which apps take a publish there
 ```
 
-`src/node/apps.js` is the client (`apps({ api, token, owner? })`). A front end that serves people (fangorn.network) calls the pool with `ADMIN_TOKEN` and `x-westmarch-owner: 0x…`: then the pool shows and changes only that owner's apps, makes new ones theirs, and caps them at `APPS_PER_OWNER`. Prices, tiers and how much gas a person may use are the front end's to decide.
+`src/node/apps.js` is the client (`apps({ api, token, owner?, fetch? })`, imported as `@fangorn-network/westmarch/control`). It runs in Node and in a Worker; a Worker with the pool as a service binding passes `fetch: (u, i) => env.POOL.fetch(u, i)` and `api: "https://pool/_pool"`:
+
+```js
+import { apps } from "@fangorn-network/westmarch/control";
+const pool = apps({ api: "https://pool/_pool", token: env.POOL_ADMIN_TOKEN, owner, fetch: (u, i) => env.POOL.fetch(u, i) });
+await pool.put("notes", { follow: [`${owner}/notes`] }, { hostname: false });   // list, get, remove, pause, resume, run
+await pool.routes(owner, "notes");                                              // [{ name, runtime, url, path?, … }]
+await pool.app("notes", "/publish", { method: "POST", body });                  // the app's own route: a raw Response
+```
+
+Failed calls throw an `Error` with the server's message and its `status` (a missing app is `404`). `routes` is the pool's alone (a front end like fangorn.network doesn't serve it to people). `app(name, path, init)` sends `init` as given, without the client's bearer or owner, to `<api>/../apps/<name><path>`: `https://<pool>/apps/<name>` for the pool, `https://fangorn.network/apps/<name>` for fangorn.network. A front end that serves people (fangorn.network) calls the pool with `ADMIN_TOKEN` and `x-westmarch-owner: 0x…`: then the pool shows and changes only that owner's apps, makes new ones theirs, and caps them at `APPS_PER_OWNER`. Prices, tiers and how much gas a person may use are the front end's to decide.
 
 The admin API is in [docs/API.md#the-pool](docs/API.md#the-pool).
 
@@ -229,7 +240,7 @@ this repo.
 | | [mcp.js](src/node/mcp.js) | the stdio MCP server (`westmarch-mcp`) |
 | | [client.js](src/node/client.js) | the SDK client from a config (`"network": "sandbox"` included) |
 | | [sandbox.js](src/node/sandbox.js) | the local sandbox: anvil, the contracts, Multicall3, and a stand-in storage worker and gateway |
-| | [apps.js](src/node/apps.js), [apps-cli.js](src/node/apps-cli.js) | the apps control-plane client, `apps({ api, token, owner? })`, and `westmarch apps` |
+| | [apps.js](src/node/apps.js), [apps-cli.js](src/node/apps-cli.js) | the apps control-plane client, `apps({ api, token, owner?, fetch? })` (apps, publish routes, an app's own routes), and `westmarch apps` |
 
 ### Package entry points
 

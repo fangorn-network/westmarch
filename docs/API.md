@@ -432,6 +432,7 @@ At most 5 MB decoded. Its CID is set as `payload.src`, overwriting any given one
 | `GET` | `/_pool/routes?publisher=0x…&repo=<name>` | `{ routes: [{ name, runtime, url, path?, network, publishPerDay, owner }] }`: the apps, pooled or dedicated and not paused, that follow that publisher's repo and publish |
 
 - **Auth.** Every `/_pool` route takes `Authorization: Bearer <ADMIN_TOKEN>`, else `401`.
+- **Client.** `apps()` in [src/node/apps.js](../src/node/apps.js) (`@fangorn-network/westmarch/control`) calls `/_pool/apps*` and `/_pool/routes`, and `app(name, path, init)` reaches `/apps/<name>/…`; `westmarch apps --api https://<pool>/_pool` from a terminal.
 - **Owners.** With `x-westmarch-owner: 0x…` as well (a front end acting for a person), `/_pool/apps` is only that owner's: the list is theirs, a new app becomes theirs, and any other app is `404`. `APPS_PER_OWNER` (default 3) caps how many they have (`409` past it). Without the header, an operator sees and changes every app, and an update keeps an app's owner.
 - **Hostnames.** `PUT …?hostname=none` makes none: the app is reached only by path (through a front end).
 - **Names.** Lowercase letters, digits and dashes, up to 58, and not reserved (`pool`, `www`, `registry`, …). Else `400`.

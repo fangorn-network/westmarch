@@ -246,7 +246,9 @@ route runs and settled only if it answered without error.
 
 With `x-westmarch-owner: 0x…`, `/_pool/apps*` acts for that owner only: it lists their apps, a new app becomes
 theirs, any other app answers 404, and `APPS_PER_OWNER` caps how many they hold. The same API shape is served to people
-by `fangorn.network/api/apps` (with plan policy on top). `westmarch apps --api <url> --token <t>` speaks it.
+by `fangorn.network/api/apps` (with plan policy on top). `westmarch apps --api <url> --token <t>` speaks it, and
+`src/node/apps.js` (`…/control`) is the client, in Node or a Worker: the apps calls, `routes(publisher, repo)`, and
+`app(name, path, init)` for an app's own routes beside the API (`/apps/<name>/…`).
 
 ### 5.4 Storage worker
 

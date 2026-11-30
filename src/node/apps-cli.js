@@ -5,6 +5,7 @@
 //   westmarch apps put <name> <config.json | ->   [--no-hostname]
 //   westmarch apps rm <name>
 //   westmarch apps pause | resume | run <name>
+//   westmarch apps routes <publisher> <repo>   the pool's: which apps take a publish into that repo
 //
 // --api <url>    the control plane (default $WESTMARCH_API, else https://fangorn.network/api)
 // --token <t>    a Fangorn token from fangorn.network (default $FANGORN_TOKEN), or the pool's ADMIN_TOKEN
@@ -14,7 +15,7 @@
 import { readFileSync } from "node:fs";
 import { apps } from "./apps.js";
 
-const USAGE = "usage: westmarch apps [list | get <name> | put <name> <config.json|-> [--no-hostname] | rm <name> | pause|resume|run <name>] [--api URL] [--token T] [--owner 0x…]";
+const USAGE = "usage: westmarch apps [list | get <name> | put <name> <config.json|-> [--no-hostname] | rm <name> | pause|resume|run <name> | routes <publisher> <repo>] [--api URL] [--token T] [--owner 0x…]";
 
 export function parse(argv) {
     const opts = {}, args = [];
@@ -44,6 +45,10 @@ export async function main(argv, { env = process.env, out = (v) => console.log(J
         }
         case "rm": return out(await client.remove(name));
         case "pause": case "resume": case "run": return out(await client[cmd](name));
+        case "routes": {
+            if (!name || !file) throw new Error(USAGE);
+            return out(await client.routes(name, file));
+        }
         default: throw new Error(USAGE);
     }
 }
