@@ -13,11 +13,13 @@ code it describes.
 
 ## 1. Summary
 
-- **Fangorn** is a protocol for publishing signed, typed records. A **publisher** (an Ethereum address) keeps
-  **repos**. A repo is a set of **records** (`{ id, type, payload }`).
-  - Each change to a repo is a **commit**: a CAR file on IPFS, addressed by its CID.
-  - The repo's current commit (its **head**) is recorded on chain in the **DataRegistry** contract.
-  - A head only moves on the publisher's EIP-712 signature.
+- **Fangorn** is a protocol for publishing signed, typed records. A **publisher** (an Ethereum address) owns **repos**. Each repo is a single-publisher **Merkle clock**: a chain of **commits**, each linking its parent.
+  - A commit is one event in the clock: a diff (records put and deleted) plus the root of the resulting record tree
+    (an MST). The new blocks travel as a CAR on IPFS.
+  - A repo's state at any commit is its set of **records** (`{ id, type, payload }`), unique by `id`. Records are
+    state, not events: publishing an `id` again replaces it.
+  - The latest commit (the **head**) is recorded on chain in the **DataRegistry** contract, and only moves on the
+    publisher's EIP-712 signature.
 - **Indexes** (westmarch) follow sets of repos, rebuild their state from the chain log and IPFS, and serve search and
   MCP. An index holds no authority: anyone can rebuild it from the chain and IPFS.
 - **The registry** is one index that follows every repo on the network. It lists each repo and its agent card. It is
@@ -49,7 +51,8 @@ code it describes.
 | publisher | An Ethereum address. Owns its repos; only its signature moves their heads |
 | repo | `(publisher, name)`. A name means nothing without its publisher: the same name under two publishers is two unrelated repos |
 | record | `{ id, type, payload }`. Unique by `id` in a repo; publishing an `id` again replaces it. `payload.src` (optional) is a file's CID; `payload.mime` its type (no `mime`: JSON) |
-| commit | A CAR on IPFS holding the repo's record tree (an MST) and its parent. Its CID is the head |
+| Merkle clock | A chain of content-addressed events, each linking its parent ([Merkle-CRDTs](https://research.protocol.ai/publications/merkle-crdts-merkle-dags-meet-crdts/psaras2020.pdf)). Every repo is one, with a single writer: its publisher |
+| commit | One event in a repo's Merkle clock: a DAG-CBOR block `{ epoch, parent, diff, root, repo, car }`. `parent` links the previous commit, `diff` the records put and deleted, `root` the resulting record tree (an MST), `car` the CAR on IPFS carrying the new blocks. Its CID is the head |
 | head | The commit CID the DataRegistry holds for `(publisher, keccak256(name))`, with an epoch |
 | Update | The EIP-712 message that moves a head: `{ publisher, repo, epoch, parent, diff, root, car }`. Relayed by anyone via `updateBySig`; valid only with the publisher's signature |
 | stitch | One block recording the heads of every repo an index follows, folded from the DataRegistry's update log. An index's version is its stitch root |
@@ -353,6 +356,87 @@ caller ──► portal /api/publish
                           read back the record at the new head
             6 drop the derived grant; Meter.landed (or Meter.paid + settle); POST /_pool/apps/<name>/run
             ◄── { publisher, repo, id, cid, txHash, via: { app, runtime }, usage }
+```
+
+``` mermaid
+sequenceDiagram
+    autonumber
+    actor Caller
+    participant Portal as Portal (/api/publish)
+    participant Pool as POOL Service
+    participant Meter as Meter / x402
+    participant App as Target App<br/>(Pooled or Dedicated)
+    participant Storage as Storage & Pinata
+    participant Privy as Privy Signer
+    participant Chain as Blockchain<br/>(Multicall3)
+
+    Caller->>+Portal: POST /api/publish (Bearer token, payload)
+
+    %% Step 1
+    Note over Portal: 1. Resolve token → global grant → address
+
+    %% Step 2
+    Portal->>+Pool: 2. GET /_pool/routes?publisher=&repo= (for each repo)
+    Pool-->>-Portal: Route intersection
+    Note over Portal: Select app: body.app | personal | 1st pooled | 1st dedicated
+    opt No matching app found
+        Portal->>+Pool: PUT /_pool/apps/u-<addr10>-sepolia<br/>(owner=caller, follow <addr>/*, ?hostname=none)
+        Pool-->>-Portal: Provisioned personal app
+    end
+
+    %% Step 3
+    Portal->>+Meter: 3. Meter.reserve({ commits, bytes })
+    alt Quota fits
+        Meter-->>Portal: Approved (continue)
+    else Quota exceeded (x402 flow)
+        Meter-->>Portal: Over limit
+        Portal-->>Caller: 402 Payment Required + PAYMENT-REQUIRED<br/>($0.01/commit + $0.05/MB, min $0.01, USDC on Base)
+        Caller->>Portal: Retry POST /api/publish + PAYMENT-SIGNATURE
+        Portal->>Meter: Verify PAYMENT-SIGNATURE
+        Meter-->>Portal: Verified (hold settlement until Step 6)
+    end
+    deactivate Meter
+
+    %% Step 4 & 5
+    Note over Portal: 4. Derive scoped grant fgn_d_<br/>(app, repos, n, 300s TTL)
+
+    alt Runtime: Pooled
+        Portal->>+App: 5. POOL.fetch(/apps/<name>/publish) + derived grant
+    else Runtime: Dedicated
+        Portal->>+App: 5. fetch(https://<host>/publish) + derived grant
+    end
+
+    rect rgb(245, 248, 255)
+        Note over App,Chain: App Execution Pipeline
+        App->>+Portal: Validate → GET /api/grant
+        Portal-->>-App: Grant claims
+        App->>+Storage: Upload file (Storage worker → Pinata, signed by app key)
+        Storage-->>-App: File CID
+        Note over App: Check schema & rules
+        App->>+Storage: Build commit(s) (CAR → storage)
+        Storage-->>-App: Commit CID
+        App->>+Portal: POST /api/sign { messages }
+        Portal->>+Privy: Sign payload as person
+        Privy-->>-Portal: Signature
+        Portal-->>-App: Signature
+        Note over App: Verify signature == person
+        App->>+Chain: Relay updateBySig (Multicall3, app pays gas)
+        Chain-->>-App: txHash
+        App->>+Storage: Read back record at new head
+        Storage-->>-App: Confirmed record
+    end
+
+    App-->>-Portal: Publish result ({ publisher, repo, id, cid, txHash })
+
+    %% Step 6
+    Note over Portal: 6. Drop derived grant (fgn_d_)
+    par Post-publish accounting
+        Portal->>Meter: Meter.landed (or Meter.paid + settle x402)
+    and Record execution
+        Portal->>Pool: POST /_pool/apps/<name>/run
+    end
+
+    Portal-->>-Caller: 200 OK { publisher, repo, id, cid, txHash, via: { app, runtime }, usage }
 ```
 
 | Step | Est. cost to Fangorn |

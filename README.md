@@ -21,7 +21,7 @@ cp app.example.json app.json      # then put your publishers and repos in it
 npm start                         # follow app.json into index.db, live (Ctrl-C to stop)
 node src/node/run.js app.json --once   # or: catch up once, then exit
 ```
-
+gi
 `app.json`:
 
 ```json

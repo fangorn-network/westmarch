@@ -67,7 +67,7 @@ export class App extends DurableObject {
 
     async setHostname(hostname) { hostname ? await this.ctx.storage.put("hostname", hostname) : await this.ctx.storage.delete("hostname"); }
 
-    /** Stops its runs. It keeps serving what it has. */
+    /** Stop running. Will still serve whatever is in storage */
     async pause() {
         if (!(await this.ctx.storage.get("config"))) return null;
         await this.ctx.storage.put("paused", true);
@@ -75,7 +75,7 @@ export class App extends DurableObject {
         return this.status();
     }
 
-    /** Runs again now, from the saved stitch. */
+    /** Resume from the latest repo heads */
     async resume() {
         if (!(await this.ctx.storage.get("config"))) return null;
         await this.ctx.storage.delete("paused");
@@ -83,6 +83,10 @@ export class App extends DurableObject {
         return this.status();
     }
 
+    /**
+     * Get the status of the app
+     * @returns { name, paused, stitch, records, embedCache, lastRun, gas }
+     */
     async status() {
         const s = await this.ctx.storage.get(["name", "config", "address", "hostname", "paused", "lastRun", "lastError", "gas"]);
         if (!s.get("config")) return null;
@@ -100,7 +104,7 @@ export class App extends DurableObject {
         };
     }
 
-    /** Gone: alarm, config, key and index. Its gas wallet's key goes with it, so drain the wallet first. */
+    // Removes all alarms and storage values
     async remove() {
         await this.ctx.storage.deleteAlarm();
         await this.ctx.storage.deleteAll();
@@ -120,6 +124,7 @@ export class App extends DurableObject {
             await update(env, (m) => console.log(`${name}: ${m}`), this.runOpts);
             await this.ctx.storage.put("lastRun", new Date().toISOString());
             await this.ctx.storage.delete("lastError");
+
             const gas = await this.ctx.storage.get("gas");
             if (Date.now() - (gas?.at ?? 0) > (Number(this.env.GAS_EVERY) || GAS_EVERY)) await this.fund();
         } catch (e) {
@@ -127,7 +132,11 @@ export class App extends DurableObject {
             await this.ctx.storage.put({ lastRun: new Date().toISOString(), lastError: String(e?.message ?? e) });
         } finally {
             // not if it was removed or paused while this run was out
-            if ((await this.ctx.storage.get("config")) && !(await this.ctx.storage.get("paused"))) await this.ctx.storage.setAlarm(Date.now() + RUN_EVERY);
+            if ((await this.ctx.storage.get("config"))
+                && !(await this.ctx.storage.get("paused"))
+            ) {
+                await this.ctx.storage.setAlarm(Date.now() + RUN_EVERY);
+            }
         }
     }
 }
