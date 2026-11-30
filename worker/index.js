@@ -82,12 +82,12 @@ const json = (v, status = 200) => new Response(JSON.stringify(v), { status, head
 const x402Network = (env) => `eip155:${networkOf(env).chain.id}`;
 
 /** GET /api.json: what this deployment is and how to use it (worker/API.md, Manifest). `origin` is the API's own. */
-export function manifest(config, { origin, gateway, name, paywall }) {
+export function manifest(config, { origin, gateway, name, paywall, fangorn = FANGORN }) {
     const repos = reposOf(config) ?? [], publish = Boolean(config.publishPerDay), mcp = `${origin}/mcp`;
     return {
         name, network: config.network ?? "baseSepolia", gateway, repos, types: config.types ?? {}, schema: config.schema ?? null, rules: listOf(config.rules), publish, mcp,
         ...(paywall && { x402: { facilitator: config.x402.facilitator ?? FACILITATOR, routes: priceList(paywall.routes) } }),
-        ...(publish && { connect: `${FANGORN}/#/connect?${new URLSearchParams({ app: origin, repos: repos.join(","), name, mcp, ...(config.grantPerDay && { perDay: String(config.grantPerDay) }) })}` }),
+        ...(publish && { connect: `${fangorn}/#/connect?${new URLSearchParams({ app: origin, repos: repos.join(","), name, mcp, ...(config.grantPerDay && { perDay: String(config.grantPerDay) }) })}` }),
     };
 }
 
@@ -173,7 +173,7 @@ export function indexer({ name, instructions, tools = [] } = {}) {
             const config = env.CONFIG, appName = name ?? config.name ?? "westmarch", meta = { get: index.getMeta, set: index.setMeta };
             // The app's public base: its own origin, or the one a router in front gives (worker/pool.js, for /apps/<name>/).
             const origin = req.headers.get(ORIGIN_HEADER) ?? url.origin;
-            const info = () => manifest(config, { origin, gateway, name: appName, paywall });
+            const info = () => manifest(config, { origin, gateway, name: appName, paywall, fangorn: fangornUrl(env) });
             if (url.pathname === "/api.json") return json(info());
             if (url.pathname === "/view.json") {
                 const s = await index.getMeta("stitch");
@@ -206,7 +206,7 @@ export function indexer({ name, instructions, tools = [] } = {}) {
                     name: appName,
                     instructions: typeof told === "function" ? told(gateway) : told?.replaceAll("{gateway}", gateway),
                     types: config.types, repos,
-                    ...(config.publishPerDay && { publish: (token, body) => publish({ fangorn, config, meta, check: checkOf(env) }, token, body), connect: info().connect }),
+                    ...(config.publishPerDay && { publish: (token, body) => publish({ fangorn, config, meta, check: checkOf(env), base: fangornUrl(env) }, token, body), connect: info().connect }),
                     tools,
                 }, msg);
                 if (!answer) return new Response(null, { status: 202, headers: { "access-control-allow-origin": "*" } });
@@ -222,7 +222,7 @@ export function indexer({ name, instructions, tools = [] } = {}) {
                 if (!token) return json({ error: "a fangorn.network grant token is the bearer" }, 401);
                 const body = await req.json().catch(() => null);
                 const fangorn = fangornOf(env);
-                try { return json(await publish({ fangorn, config, meta, check: checkOf(env) }, token, body ?? {})); }
+                try { return json(await publish({ fangorn, config, meta, check: checkOf(env), base: fangornUrl(env) }, token, body ?? {})); }
                 catch (e) { return json({ error: e.message }, e.status ?? 502); }
             }
             if (url.pathname === "/repos" && index.find) {
@@ -248,6 +248,9 @@ export function indexer({ name, instructions, tools = [] } = {}) {
 /** A paywall's routes as the manifest lists them: "METHOD /path" → { price, network, payTo, description? }. */
 const priceList = (routes) => Object.fromEntries(Object.entries(routes).map(([k, r]) =>
     [k, { price: r.accepts.price, network: r.accepts.network, payTo: r.accepts.payTo, ...(r.description && { description: r.description }) }]));
+
+/** The fangorn.network this deployment's grants come from: FANGORN_URL (an environment's own, e.g. staging), else production. */
+export const fangornUrl = (env) => (env.FANGORN_URL || FANGORN).replace(/\/$/, "");
 
 /** /publish's check: the app's checker (src/validate.js), built on first use, or null when it checks nothing. */
 const checkOf = (env) => async (record, ctx) => (await checkerOf(env.CONFIG, env.VALIDATOR))?.check(record, ctx) ?? null;

@@ -19,6 +19,7 @@
 //   DELETE /_pool/apps/<name>         remove it: hostname, alarm, index and key gone (drain the wallet first)
 //   PUT    /_pool/dedicated/<name>    { url, follow | repos, network?, publishPerDay? } → list a Worker of its own here,
 //   DELETE /_pool/dedicated/<name>    so routes find it too (the pool doesn't run it)
+//   GET    /_pool/health              → { ok, commit, env, fangorn }: no auth (BUILD_COMMIT and ENVIRONMENT vars)
 //   GET    /_pool/routes?publisher=&repo=  → { routes }: the apps, pooled or dedicated, that take a publish into that
 //                                     publisher's repo (they follow it and publish)
 // /_pool/* takes `Authorization: Bearer <ADMIN_TOKEN>`. With `x-westmarch-owner: 0x…` as well (a front end acting for a
@@ -30,7 +31,8 @@
 //
 // Bindings: APPS (class App), DIRECTORY (class Directory), EMBEDS (class Embeds; optional), AI. Secrets ADMIN_TOKEN,
 // MASTER_KEY (32 bytes, hex: seals each app's gas key), CF_API_TOKEN (optional: hostnames), FUNDER_KEY and
-// FUNDER_KEY_BASE (optional: gas). Vars POOL_ZONE, POOL_SERVICE, CF_ACCOUNT_ID, and optionally APPS_PER_OWNER (3),
+// FUNDER_KEY_BASE (optional: gas). Vars POOL_ZONE, POOL_SERVICE, CF_ACCOUNT_ID, and optionally FANGORN_URL (the fangorn.network apps call for grants and
+// signatures; default production), BUILD_COMMIT and ENVIRONMENT (reported by /_pool/health), APPS_PER_OWNER (3),
 // GAS_MIN, GAS_TOPUP (ether) and GAS_EVERY (ms). See worker/pool.wrangler.example.json.
 //
 // Only handlers and classes may be exported here (the runtime reads every export as an entrypoint): helpers live in
@@ -308,6 +310,8 @@ export default {
         const d = url.pathname.match(/^\/_pool\/dedicated\/([^/]+)\/?$/);
         if (d) return dedicated(req, env, d[1]);
         if (url.pathname === "/_pool/routes") return publishRoutes(req, env);
+        // Public: what's deployed, for an environment's verify step. No app names, nothing secret.
+        if (url.pathname === "/_pool/health") return json({ ok: true, service: "westmarch-pool", commit: env.BUILD_COMMIT ?? null, env: env.ENVIRONMENT ?? null, fangorn: env.FANGORN_URL ?? null });
         const route = routeOf(req, env.POOL_ZONE);
         if (!route) return json({ error: `no app here: <name>.${env.POOL_ZONE ?? "<POOL_ZONE>"} or /apps/<name>/` }, 404);
         return env.APPS.get(env.APPS.idFromName(route.name)).fetch(route.req);

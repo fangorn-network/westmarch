@@ -358,3 +358,17 @@ test("x402 in the pool: configOf takes it, and checks every route has a price, p
     expect(() => configOf("shop", { repos: ["shop"], x402: { payTo: ALICE, routes: { "search": "$0.01" } } })).toThrow(/METHOD/);
     expect(configOf("shop", { repos: ["shop"], x402: { payTo: ALICE, network: "eip155:8453", routes: { "GET /search": "$0.01" } } }).x402.network).toBe("eip155:8453");
 });
+
+test("an environment's own fangorn.network: apps call it for grants, link to it for connect; health reports it", async () => {
+    const env = Object.assign(poolEnv(), { FANGORN_URL: "https://staging.fangorn.network/", BUILD_COMMIT: "abc123", ENVIRONMENT: "staging" }); // the namespaces hold this object
+    await call(env, "PUT", "/_pool/apps/shop", { repos: ["shop"], publishPerDay: 5 });
+    expect((await get(env, "https://shop.pool.test/api.json")).connect).toMatch(/^https:\/\/staging\.fangorn\.network\/#\/connect\?/);
+    const seen = [], real = globalThis.fetch;
+    globalThis.fetch = async (url) => { seen.push(String(url)); return new Response(JSON.stringify({ error: "no such grant" }), { status: 401, headers: { "content-type": "application/json" } }); };
+    try {
+        const res = await pool.fetch(new Request("https://shop.pool.test/publish", { method: "POST", headers: { authorization: "Bearer fgn_x", "content-type": "application/json" }, body: JSON.stringify({ repo: "shop", record: { id: "a", type: "t" } }) }), env);
+        expect(res.status).toBe(401);
+    } finally { globalThis.fetch = real; }
+    expect(seen).toEqual(["https://staging.fangorn.network/api/grant"]);
+    expect(await get(env, "https://pool.workers.dev/_pool/health")).toEqual({ ok: true, service: "westmarch-pool", commit: "abc123", env: "staging", fangorn: "https://staging.fangorn.network/" });
+});

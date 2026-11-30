@@ -73,7 +73,9 @@ export async function openKey(master, sealed) {
  * The env worker/index.js runs one app with: the pool's AI, the app's CONFIG, DB and INDEXER_KEY, and EMBED_CACHE
  * (`({ model, prompt }) → cache`, worker/embeds.js) when the pool has one.
  */
-export const appEnv = (env, { config, db, key, embedCache }) => ({ AI: env.AI, CONFIG: config, DB: db, INDEXER_KEY: key, ...(embedCache && { EMBED_CACHE: embedCache }) });
+export const appEnv = (env, { config, db, key, embedCache }) => ({
+    AI: env.AI, CONFIG: config, DB: db, INDEXER_KEY: key, ...(embedCache && { EMBED_CACHE: embedCache }), ...(env.FANGORN_URL && { FANGORN_URL: env.FANGORN_URL }),
+});
 
 /**
  * Which app a request is for, and the request as the app sees it: by host (<name>.<POOL_ZONE>, a reserved name falls
