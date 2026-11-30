@@ -7,10 +7,10 @@
 // For each N, N more agents each publish 5 notes to their own "memory" repo, then an app follows all of
 // them. The embedder is a fake one, so the numbers are the infrastructure's, not the model's.
 
-import { run } from "../src/run.js";
-import { fold } from "../src/fold.js";
-import { patternsOf } from "../src/stitcher.js";
-import { fakeEmbedder } from "../src/testing.js";
+import { run } from "../src/node/run.js";
+import { fold } from "../src/core/fold.js";
+import { patternsOf } from "../src/core/stitcher.js";
+import { fakeEmbedder } from "../src/testing/fakes.js";
 import { agent, metered, say, h, chain } from "./lib.js";
 
 const sizes = (process.argv[2] ?? "8,32,96").split(",").map(Number);

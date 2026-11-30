@@ -1,27 +1,63 @@
 {
   "name": "@fangorn-network/westmarch",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Follows Fangorn repos into a searchable index, locally or as a Cloudflare Worker, and serves it to agents over MCP",
   "license": "MIT",
   "type": "module",
   "exports": {
-    ".": "./src/stitcher.js",
-    "./worker": "./worker/index.js",
-    "./worker/*": "./worker/*.js",
-    "./*": "./src/*.js",
-    "./package.json": "./package.json"
+    ".": "./src/core/stitcher.js",
+    "./worker": "./src/indexer/index.js",
+    "./worker/main": "./src/indexer/main.js",
+    "./pool": "./src/pool/index.js",
+    "./package.json": "./package.json",
+    "./stitcher": "./src/core/stitcher.js",
+    "./store": "./src/core/store.js",
+    "./fold": "./src/core/fold.js",
+    "./view": "./src/core/view.js",
+    "./multicall": "./src/core/multicall.js",
+    "./validate": "./src/core/validate.js",
+    "./d1": "./src/search/d1.js",
+    "./sqlite": "./src/search/sqlite.js",
+    "./repos": "./src/search/repos.js",
+    "./ranking": "./src/search/ranking.js",
+    "./gemma": "./src/embed/gemma.js",
+    "./embed": "./src/embed/local.js",
+    "./embed.worker": "./src/embed/thread.js",
+    "./run": "./src/node/run.js",
+    "./mcp": "./src/node/mcp.js",
+    "./client": "./src/node/client.js",
+    "./sandbox": "./src/node/sandbox.js",
+    "./control": "./src/node/apps.js",
+    "./apps-cli": "./src/node/apps-cli.js",
+    "./testing": "./src/testing/fakes.js",
+    "./worker/index": "./src/indexer/index.js",
+    "./worker/mcp": "./src/indexer/mcp.js",
+    "./worker/publisher": "./src/indexer/publisher.js",
+    "./worker/paywall": "./src/indexer/paywall.js",
+    "./worker/validator": "./src/indexer/validator.js",
+    "./worker/no-model": "./src/embed/no-model.js",
+    "./worker/pool": "./src/pool/index.js",
+    "./worker/tenant": "./src/pool/tenant.js",
+    "./worker/control": "./src/pool/control.js",
+    "./worker/domains": "./src/pool/domains.js",
+    "./worker/embeds": "./src/pool/embeds.js",
+    "./worker/sql": "./src/pool/sql.js",
+    "./worker/testing-cf": "./src/testing/cloudflare-workers.js",
+    "./*": "./src/*.js"
   },
   "scripts": {
-    "start": "node src/run.js app.json",
-    "mcp": "node src/mcp.js app.json",
+    "start": "node src/node/run.js app.json",
+    "mcp": "node src/node/mcp.js app.json",
     "test": "vitest run",
-    "sandbox": "node src/sandbox.js"
+    "sandbox": "node src/node/sandbox.js"
   },
   "dependencies": {
     "@cfworker/json-schema": "^4.1.6",
     "@fangorn-network/sdk": "^0.2.4",
     "@huggingface/transformers": "^4.2.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
+    "@x402/core": "^2.32.0",
+    "@x402/evm": "^2.32.0",
     "viem": "^2.56.3",
     "zod": "^4.6.7"
   },
@@ -32,8 +68,8 @@
     "vitest": "^5.1.0"
   },
   "bin": {
-    "westmarch": "./src/run.js",
-    "westmarch-mcp": "./src/mcp.js"
+    "westmarch": "./src/node/run.js",
+    "westmarch-mcp": "./src/node/mcp.js"
   },
   "repository": {
     "type": "git",
@@ -41,7 +77,7 @@
   },
   "files": [
     "src",
-    "worker",
+    "deploy",
     "!**/*.test.js"
   ]
 }

@@ -4,8 +4,8 @@ import { readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { createPublicClient, http } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
-import { client } from "../src/client.js";
-import { readSandbox } from "../src/sandbox.js";
+import { client } from "../src/node/client.js";
+import { readSandbox } from "../src/node/sandbox.js";
 
 export const SANDBOX = process.env.SANDBOX ?? ".sandbox";
 export const { deployment, keys } = readSandbox(SANDBOX);

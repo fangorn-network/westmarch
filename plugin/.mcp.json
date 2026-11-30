@@ -1,5 +1,0 @@
-{
-  "mcpServers": {
-    "fangorn": { "type": "http", "url": "https://fangorn.network/mcp" }
-  }
-}

@@ -5,14 +5,14 @@
 //   node examples/game.js       # in another
 //
 // Territory on a 6×6 board. Each player writes moves to their OWN repo, "territory-1": one move per
-// commit. The game is a pure reducer over those commits in the chain's log order (src/fold.js), so every
+// commit. The game is a pure reducer over those commits in the chain's log order (src/core/fold.js), so every
 // player, referee and spectator computes the same board, and nobody hosts it. Anyone with a repo of that
 // name has joined. Rules (enforced by every reader, not by a server): one move per commit, never two turns
 // in a row, an empty cell next to your own territory, and past moves can't be changed or deleted.
 
 import { createHash } from "node:crypto";
-import { fold } from "../src/fold.js";
-import { digestOf } from "../src/sandbox.js";
+import { fold } from "../src/core/fold.js";
+import { digestOf } from "../src/node/sandbox.js";
 import { agent, metered, say, h, who } from "./lib.js";
 
 // The block a stitch was folded up to. ponytail: Fangorn.readStitch drops `t` (the engine has it); return it
