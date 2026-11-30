@@ -10,7 +10,8 @@
 
 import { createPublicClient, createWalletClient, http, parseEther } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
-import { stitchFilter, SupportedNetworks } from "@fangorn-network/sdk";
+import { stitchFilter } from "@fangorn-network/sdk";
+import { deployedNetwork } from "./index.js";
 import { patternsOf } from "../src/stitcher.js";
 
 export const OWNER_HEADER = "x-westmarch-owner";
@@ -52,8 +53,10 @@ export function gasStation(env, clients) {
     const keyFor = (network) => (network === "base" ? env.FUNDER_KEY_BASE : env.FUNDER_KEY);
     const made = {};
     const clientOf = clients ?? ((network) => {
-        const net = SupportedNetworks[network], key = keyFor(network);
-        if (!net || !key) return null;
+        const key = keyFor(network);
+        if (!key) return null;
+        let net;
+        try { net = deployedNetwork(network, env.DEPLOYMENT); } catch { return null; }
         return made[network] ??= (() => {
             const transport = http(net.rpcUrl), reader = createPublicClient({ chain: net.chain, transport });
             const wallet = createWalletClient({ account: privateKeyToAccount(key), chain: net.chain, transport });

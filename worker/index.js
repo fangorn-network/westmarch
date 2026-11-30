@@ -28,7 +28,8 @@
 //
 // Bindings: DB (D1), AI (Workers AI), ASSETS?, CONFIG (a JSON var: follow (publisher/repo pairs) or repos and publishers?,
 // network, publishView?, name?, publishPerDay?, grantPerDay?, instructions?, types?, schema?, rules?, index?, x402?), VALIDATOR (a service
-// binding to the app's validator Worker, worker/validator.js) when CONFIG names rules, and the secret INDEXER_KEY: it signs the stitch blocks' uploads and the view's commits, and pays their gas.
+// binding to the app's validator Worker, worker/validator.js) when CONFIG names rules, optionally FANGORN_URL and DEPLOYMENT
+// (deployedNetwork: another deployment of the network, e.g. a local sandbox chain), and the secret INDEXER_KEY: it signs the stitch blocks' uploads and the view's commits, and pays their gas.
 
 import { Fangorn, SupportedNetworks } from "@fangorn-network/sdk";
 import { DOCUMENT, QUERY, matryoshka } from "../src/gemma.js";
@@ -59,11 +60,20 @@ const GATE_MARGIN = 30n;
 
 // The named network exactly as the SDK has it. Not spread over FangornConfig: a network without its own upload worker
 // or SettlementRegistry (Base mainnet) would inherit Base Sepolia's, and an unknown name would silently be Base Sepolia.
-export const networkOf = (env) => {
-    const net = env.CONFIG.network ?? "baseSepolia";
-    if (!SupportedNetworks[net]) throw new Error(`unknown network "${net}": one of ${Object.keys(SupportedNetworks).join(", ")}`);
-    return SupportedNetworks[net];
-};
+export const networkOf = (env) => deployedNetwork(env.CONFIG.network ?? "baseSepolia", env.DEPLOYMENT);
+
+/**
+ * A named network, with DEPLOYMENT (a JSON var, or an object) laid over it: { rpcUrl, dataRegistryContractAddress,
+ * settlementRegistryContractAddress?, signedUrlWorker, ipfsGateway, fromBlock? }, as src/sandbox.js writes it. Points a
+ * Worker at another deployment of the same chain id (a local sandbox chain) without a network of its own in the SDK.
+ */
+export function deployedNetwork(name, deployment) {
+    const base = SupportedNetworks[name];
+    if (!base) throw new Error(`unknown network "${name}": one of ${Object.keys(SupportedNetworks).join(", ")}`);
+    if (!deployment) return base;
+    const d = typeof deployment === "string" ? JSON.parse(deployment) : deployment;
+    return { ...base, ...d, ...(d.fromBlock != null && { fromBlock: BigInt(d.fromBlock) }) };
+}
 /**
  * The index CONFIG.index names: "repos" (a row per repo: head and card, src/repos.js), else records (src/d1.js), gated
  * by `gate` (gatesOf(CONFIG)): with schemas or rules in CONFIG, it serves only records that passed them.

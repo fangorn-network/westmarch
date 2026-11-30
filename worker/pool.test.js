@@ -372,3 +372,12 @@ test("an environment's own fangorn.network: apps call it for grants, link to it 
     expect(seen).toEqual(["https://staging.fangorn.network/api/grant"]);
     expect(await get(env, "https://pool.workers.dev/_pool/health")).toEqual({ ok: true, service: "westmarch-pool", commit: "abc123", env: "staging", fangorn: "https://staging.fangorn.network/" });
 });
+
+test("DEPLOYMENT lays another deployment of a network over the SDK's (a sandbox chain): apps and gas use it", async () => {
+    const { deployedNetwork } = await import("./index.js");
+    const d = { rpcUrl: "http://127.0.0.1:8545", dataRegistryContractAddress: "0x00000000000000000000000000000000000000aa", fromBlock: "0", signedUrlWorker: "http://127.0.0.1:9000", ipfsGateway: "http://127.0.0.1:9000" };
+    const net = deployedNetwork("baseSepolia", JSON.stringify(d));
+    expect([net.rpcUrl, net.dataRegistryContractAddress, net.fromBlock, net.chain.id]).toEqual([d.rpcUrl, d.dataRegistryContractAddress, 0n, 84532]);
+    expect(deployedNetwork("baseSepolia")).toBe((await import("@fangorn-network/sdk")).SupportedNetworks.baseSepolia);
+    expect(() => deployedNetwork("moon", d)).toThrow(/unknown network/);
+});

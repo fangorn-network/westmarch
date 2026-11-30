@@ -32,7 +32,8 @@
 // Bindings: APPS (class App), DIRECTORY (class Directory), EMBEDS (class Embeds; optional), AI. Secrets ADMIN_TOKEN,
 // MASTER_KEY (32 bytes, hex: seals each app's gas key), CF_API_TOKEN (optional: hostnames), FUNDER_KEY and
 // FUNDER_KEY_BASE (optional: gas). Vars POOL_ZONE, POOL_SERVICE, CF_ACCOUNT_ID, and optionally FANGORN_URL (the fangorn.network apps call for grants and
-// signatures; default production), BUILD_COMMIT and ENVIRONMENT (reported by /_pool/health), APPS_PER_OWNER (3),
+// signatures; default production), DEPLOYMENT (JSON: another deployment of the network, e.g. a local sandbox chain;
+// worker/index.js deployedNetwork), BUILD_COMMIT and ENVIRONMENT (reported by /_pool/health), APPS_PER_OWNER (3),
 // GAS_MIN, GAS_TOPUP (ether) and GAS_EVERY (ms). See worker/pool.wrangler.example.json.
 //
 // Only handlers and classes may be exported here (the runtime reads every export as an entrypoint): helpers live in

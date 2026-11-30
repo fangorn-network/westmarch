@@ -74,7 +74,8 @@ export async function openKey(master, sealed) {
  * (`({ model, prompt }) → cache`, worker/embeds.js) when the pool has one.
  */
 export const appEnv = (env, { config, db, key, embedCache }) => ({
-    AI: env.AI, CONFIG: config, DB: db, INDEXER_KEY: key, ...(embedCache && { EMBED_CACHE: embedCache }), ...(env.FANGORN_URL && { FANGORN_URL: env.FANGORN_URL }),
+    AI: env.AI, CONFIG: config, DB: db, INDEXER_KEY: key, ...(embedCache && { EMBED_CACHE: embedCache }),
+    ...(env.FANGORN_URL && { FANGORN_URL: env.FANGORN_URL }), ...(env.DEPLOYMENT && { DEPLOYMENT: env.DEPLOYMENT }),
 });
 
 /**

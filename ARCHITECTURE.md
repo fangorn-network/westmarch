@@ -528,6 +528,8 @@ is never taken. Without `CF_API_TOKEN` in the pool, apps are reachable only by p
 | `X402_FACILITATOR` | var | `https://facilitator.payai.network` |
 | `FEE_BPS` | var | `1000` |
 | `BASE_RPC_URL` | var, optional | RPC for split calls |
+| `DEPLOYMENT` | var, optional | as the pool's: what `/api/sign` signs for |
+| `SANDBOX_KEYS` | secret, sandbox only | JSON `{ name: key }`: signs in place of Privy and enables `POST /api/dev/token`; ignored in production and off localhost |
 | `REGISTRY_URL` | var, optional | the registry `/mcp` and `/api/repos` pass through to (default `https://registry-sepolia.fangorn.network`) |
 | `BUILD_COMMIT`, `ENVIRONMENT` | var (set by ops `infra/deploy.mjs`) | reported by `/api/health` |
 | `GITHUB_TOKEN`, `OPS_REPO`, `FACILITATOR_URL`, `PAYMENT_NETWORK`, `FREE_SLOTS` | `/api/deploy` only | |
@@ -543,6 +545,7 @@ is never taken. Without `CF_API_TOKEN` in the pool, apps are reachable only by p
 | `CF_API_TOKEN` | secret, optional | Custom Domains |
 | `CF_ACCOUNT_ID`, `POOL_ZONE`, `POOL_SERVICE` | var | account, `fangorn.network`, `westmarch-pool` (unset: apps by path only) |
 | `FANGORN_URL` | var | the portal apps call for `/api/grant` and `/api/sign`, and link to for connect (default `https://fangorn.network`); also honored by dedicated Workers |
+| `DEPLOYMENT` | var, optional | JSON laid over the named network (`rpcUrl`, contract addresses, `fromBlock`, `signedUrlWorker`, `ipfsGateway`): a local sandbox chain; also honored by dedicated Workers and the portal's `/api/sign` |
 | `BUILD_COMMIT`, `ENVIRONMENT` | var (set by ops `infra/deploy.mjs`) | reported by `/_pool/health` |
 
 ### An app's `CONFIG`
@@ -564,6 +567,7 @@ is never taken. Without `CF_API_TOKEN` in the pool, apps are reachable only by p
 |---|---|---|---|---|
 | production | `fangorn.network` / `fangorn-website` | `pool.fangorn.network` / `westmarch-pool`; apps at `<app>.fangorn.network` | USDC, Base (`eip155:8453`) | exact commits, set by promotion |
 | staging | `staging.fangorn.network` / `fangorn-website-staging` | `pool-staging.fangorn.network` / `westmarch-pool-staging`; apps by path | USDC, Base Sepolia (`eip155:84532`) | branches |
+| sandbox (local) | `127.0.0.1:8787` under `wrangler dev` | `127.0.0.1:8788`, plus a registry at `:8789` | USDC, Base Sepolia (challenge only) | working trees, on westmarch's sandbox chain (`infra/local.mjs`) |
 
 **`infra/deploy.mjs <env>`** (CI: `.github/workflows/infra.yaml`, on a merged manifest change or by hand):
 1. **Preflight:** clean checkouts, required secrets, both Workers built.
