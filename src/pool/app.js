@@ -12,6 +12,13 @@ import { gasStation, publishes } from "./control.js";
 const GAS_EVERY = 15 * 60_000;
 
 const routes = indexer();
+
+// What an app has used since it was made, as running totals, so an operator can bill it for what it cost (fangorn.network
+// bills the change since its last look). Measured where Cloudflare bills: requests to the app, alarm runs, texts sent to
+// Workers AI (cache hits cost nothing and aren't counted), SQLite rows read and written by the index, the wall-clock
+// milliseconds runs and requests kept the object busy (Durable Objects bill duration), and (in status) the database's
+// size. Starts over when the app is removed and made again: `since` says when.
+const blankUsage = () => ({ since: new Date().toISOString(), requests: 0, runs: 0, embeds: 0, embedChars: 0, rowsRead: 0, rowsWritten: 0, requestMs: 0, runMs: 0 });
 const json = (v, status = 200) => new Response(JSON.stringify(v), { status, headers: { "content-type": "application/json", "access-control-allow-origin": "*" } });
 /** The pool's shared embedding cache (embeds.js), when it's bound. */
 export const embedsOf = (env) => env.EMBEDS?.get(env.EMBEDS.idFromName("embeds"));
@@ -20,24 +27,45 @@ export const embedsOf = (env) => env.EMBEDS?.get(env.EMBEDS.idFromName("embeds")
 export class App extends DurableObject {
     constructor(ctx, env) {
         super(ctx, env);
-        this.db = d1OfSql(ctx.storage);
+        this.db = d1OfSql(ctx.storage, (read, written) => { this.usage.rowsRead += read; this.usage.rowsWritten += written; });
         /** For tests: options src/indexer/index.js's update takes (a fangorn client, step sizes). */
         this.runOpts = undefined;
-        ctx.blockConcurrencyWhile(async () => { ctx.storage.sql.exec(SCHEMA); });
+        this.usage = blankUsage();
+        ctx.blockConcurrencyWhile(async () => {
+            ctx.storage.sql.exec(SCHEMA);
+            this.usage = { ...blankUsage(), ...(await ctx.storage.get("usage")) };
+        });
     }
+
+    /** Workers AI, counting the texts (and their characters) each embedding call sends. */
+    meteredAI() {
+        const ai = this.env.AI;
+        return ai && {
+            run: (model, input) => {
+                const texts = Array.isArray(input?.text) ? input.text : input?.text != null ? [input.text] : [];
+                this.usage.embeds += texts.length;
+                this.usage.embedChars += texts.reduce((n, t) => n + String(t).length, 0);
+                return ai.run(model, input);
+            },
+        };
+    }
+
+    async saveUsage() { await this.ctx.storage.put("usage", this.usage); }
 
     /** The env index.js runs this app with, or null when it isn't configured. */
     async appEnv() {
         const [config, sealed] = await Promise.all([this.ctx.storage.get("config"), this.ctx.storage.get("key")]);
         if (!config) return null;
         const store = embedsOf(this.env);
-        return appEnv(this.env, { config, db: this.db, key: await openKey(this.env.MASTER_KEY, sealed), embedCache: store && ((o) => embedCache(store, o)) });
+        const env = appEnv(this.env, { config, db: this.db, key: await openKey(this.env.MASTER_KEY, sealed), embedCache: store && ((o) => embedCache(store, o)) });
+        return { ...env, AI: this.meteredAI() };
     }
 
     /** Create or update. A new app gets a gas key and its first run now; a changed config re-indexes on the next run. */
     async configure(name, input) {
         const config = configOf(name, input);
         this.ctx.storage.sql.exec(SCHEMA); // again after a remove: deleteAll drops the tables
+        if (!(await this.ctx.storage.get("usage"))) { this.usage = blankUsage(); await this.saveUsage(); }
         if (!(await this.ctx.storage.get("key"))) {
             const { address, sealed } = await newKey(this.env.MASTER_KEY);
             await this.ctx.storage.put({ key: sealed, address });
@@ -99,6 +127,7 @@ export class App extends DurableObject {
             stitch: stitch && { root: stitch.root ?? null, block: stitch.t, caughtUp: stitch.caughtUp !== false },
             records: one("SELECT count(*) AS n FROM records").n, embedded: one("SELECT count(*) AS n FROM records WHERE vec IS NOT NULL").n,
             embedCache: meta("embedCache"),
+            usage: { ...this.usage, dbBytes: this.ctx.storage.sql.databaseSize ?? null },
             lastRun: s.get("lastRun") ?? null, lastError: s.get("lastError") ?? null,
             gas: s.get("gas") ? { ...s.get("gas"), at: new Date(s.get("gas").at).toISOString() } : null,
         };
@@ -108,11 +137,16 @@ export class App extends DurableObject {
     async remove() {
         await this.ctx.storage.deleteAlarm();
         await this.ctx.storage.deleteAll();
+        this.usage = blankUsage();
     }
 
     async fetch(req) {
         const env = await this.appEnv();
-        return env ? routes.fetch(req, env) : json({ error: "no such app" }, 404);
+        if (!env) return json({ error: "no such app" }, 404);
+        this.usage.requests++;
+        const t0 = Date.now();
+        try { return await routes.fetch(req, env); }
+        finally { this.usage.requestMs += Date.now() - t0; await this.saveUsage(); }
     }
 
     /** One run of the app's update, then the next alarm. A removed or paused app stops here. */
@@ -120,6 +154,8 @@ export class App extends DurableObject {
         const env = await this.appEnv();
         if (!env || (await this.ctx.storage.get("paused"))) return;
         const name = await this.ctx.storage.get("name");
+        this.usage.runs++;
+        const t0 = Date.now();
         try {
             await update(env, (m) => console.log(`${name}: ${m}`), this.runOpts);
             await this.ctx.storage.put("lastRun", new Date().toISOString());
@@ -131,6 +167,8 @@ export class App extends DurableObject {
             console.error(`${name}: ${e?.stack ?? e}`);
             await this.ctx.storage.put({ lastRun: new Date().toISOString(), lastError: String(e?.message ?? e) });
         } finally {
+            this.usage.runMs += Date.now() - t0;
+            if (await this.ctx.storage.get("config")) await this.saveUsage();
             // not if it was removed or paused while this run was out
             if ((await this.ctx.storage.get("config"))
                 && !(await this.ctx.storage.get("paused"))
