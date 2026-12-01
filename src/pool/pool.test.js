@@ -30,9 +30,11 @@ async function doStorage() {
         exec(query, ...args) {
             // Several statements (a schema) run whole; node:sqlite prepares only one.
             if (!args.length && /;\s*\S/.test(query.trim().replace(/;$/, ""))) { db.exec(query); return { toArray: () => [] }; }
+            // Like the runtime's cursor, it reports rows read and written (here: rows returned, rows changed).
             const st = db.prepare(query);
-            const rows = st.columns().length ? st.all(...args.map(arg)).map(out) : (st.run(...args.map(arg)), []);
-            return { toArray: () => rows };
+            let rowsWritten = 0;
+            const rows = st.columns().length ? st.all(...args.map(arg)).map(out) : (rowsWritten = Number(st.run(...args.map(arg)).changes), []);
+            return { toArray: () => rows, rowsRead: rows.length, rowsWritten };
         },
     };
     return {
@@ -164,11 +166,21 @@ test("the pool: an app added by a PUT indexes on its alarm, serves its routes, r
     expect(await status(env, "shop")).toMatchObject({ records: 1, embedded: 1, stitch: { caughtUp: true }, lastError: null });
     expect(await (await call(env, "GET", "/_pool/apps")).json()).toMatchObject({ apps: [{ name: "shop", records: 1, follow: ["shop"] }], embedCache: { n: 1 } });
 
+    // usage, as running totals: the run, the one text it embedded, the rows the index wrote
+    const ran = (await status(env, "shop")).usage;
+    expect(ran).toMatchObject({ requests: 0, runs: 1, embeds: 1, since: expect.any(String), runMs: expect.any(Number), requestMs: 0 });
+    expect(ran.embedChars).toBeGreaterThan(0);
+    expect(ran.rowsWritten).toBeGreaterThan(0);
+
     // its routes, by path and by host; by path, its urls carry the path
     expect((await get(env, "https://pool.workers.dev/apps/shop/view.json")).records.map((r) => r.id)).toEqual(["oak-table"]);
     expect((await get(env, "https://shop.pool.test/search?q=table")).map((h) => h.id)).toEqual(["oak-table"]);
     expect(await get(env, "https://shop.pool.test/api.json")).toMatchObject({ name: "shop", mcp: "https://shop.pool.test/mcp" });
     expect(await get(env, "https://pool.workers.dev/apps/shop/api.json")).toMatchObject({ mcp: "https://pool.workers.dev/apps/shop/mcp" });
+    // four requests to the app; the search embedded its query and read the index
+    const served = (await status(env, "shop")).usage;
+    expect(served).toMatchObject({ requests: 4, runs: 1, embeds: 2, since: ran.since });
+    expect(served.rowsRead).toBeGreaterThan(ran.rowsRead);
     expect((await pool.fetch(new Request("https://nope.pool.test/api.json"), env)).status).toBe(404);
 
     // a new config keeps the wallet and re-indexes on the next run
@@ -192,10 +204,10 @@ test("the pool: an app added by a PUT indexes on its alarm, serves its routes, r
     await app.alarm();
     expect(await app.ctx.storage.getAlarm()).toBeNull();
 
-    // and the same name can come back, from nothing
+    // and the same name can come back, from nothing: its usage starts over
     await call(env, "PUT", "/_pool/apps/shop", { repos: ["shop"] });
     await app.alarm();
-    expect(await status(env, "shop")).toMatchObject({ records: 1 });
+    expect(await status(env, "shop")).toMatchObject({ records: 1, usage: { runs: 1, requests: 0 } });
 });
 
 test("pause stops an app's runs and keeps it serving; resume runs it again from where it stopped", async () => {
