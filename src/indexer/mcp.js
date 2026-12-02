@@ -5,6 +5,7 @@
 // An app adds its own tools, or replaces a base one by name: { name, description, inputSchema, run(args, ctx) }.
 
 import { describe } from "../core/validate.js";
+import { b64, isSealed } from "../core/seal.js";
 
 const text = (v) => ({ content: [{ type: "text", text: JSON.stringify(v, (_, x) => (typeof x === "bigint" ? x.toString() : x)) }] });
 const MAX_INLINE = 5 * 1024 * 1024;
@@ -48,9 +49,12 @@ export const BASE = {
             repo: { type: "string" },
             id: { type: "string" },
         } },
-        async run(a, { fangorn, gateway, index }) {
+        async run(a, { fangorn, gateway, index, sealer }) {
             const [found, head] = await Promise.all([fangorn.engine.readRecord(a.publisher, a.repo, a.id), fangorn.engine.resolveHeadCommit(a.publisher, a.repo).catch(() => null)]);
             if (!found) throw new Error(`no record ${a.publisher}/${a.repo}/${a.id}`);
+            // A private app's record (src/core/seal.js): opened here; its file, if any, is sealed too, so it's inlined below.
+            const sealed = Boolean(sealer) && isSealed(found.payload);
+            if (sealed) found.payload = await sealer.open(a.publisher, a.repo, a.id, found.payload);
             // ponytail: two reads of the head, so a commit landing between them can make `head` one newer than the record's
             const record = { publisher: String(a.publisher).toLowerCase(), repo: a.repo, ...found, ...(head && { head: head.toString() }) };
             // An app that checks what it serves serves this version only once it passed (or the index hasn't caught up to it).
@@ -58,6 +62,12 @@ export const BASE = {
                 throw new Error(`${a.publisher}/${a.repo}/${a.id} isn't served here: this app hasn't checked that version yet, or refused it (see /view.json's refused)`);
             const { src, mime } = record.payload ?? {};
             if (typeof src !== "string") return record;
+            if (sealed) {
+                // The gateway only has ciphertext: the file comes back decrypted, JSON as itself, anything else as base64.
+                const bytes = await sealer.openFile(a.publisher, a.repo, a.id, await fangorn.getStorage().getFile(src));
+                if (bytes.length > MAX_INLINE) return { ...record, file: null, note: `the file is over ${MAX_INLINE >> 20} MB: too big to send here` };
+                return { ...record, file: !mime || mime === "application/json" ? JSON.parse(new TextDecoder().decode(bytes)) : { base64: b64(bytes), mime } };
+            }
             const out = { ...record, url: `${gateway}/ipfs/${src}` };
             if (mime && mime !== "application/json") return out;
             // A file without mime is JSON: inline it, so an agent gets the content in one call. Anything else stays a url.

@@ -3,7 +3,9 @@ import { memoryNetwork } from "@fangorn-network/sdk/lib/test/testbed.js";
 import { privateKeyToAccount } from "viem/accounts";
 import { timingSafeEqual } from "node:crypto";
 import pool, { App, Directory, Embeds } from "./index.js";
-import { configOf, newKey, openKey, routeOf } from "./tenant.js";
+import { configOf, newKey, openKey, routeOf, repoKeys } from "./tenant.js";
+import { sealer, isSealed } from "../core/seal.js";
+import { BASE } from "../indexer/mcp.js";
 import { domains } from "./domains.js";
 import { d1Index, SCHEMA } from "../search/d1.js";
 import { d1Shim, fakeEmbedder } from "../testing/fakes.js";
@@ -46,6 +48,7 @@ async function doStorage() {
         async get(k) { return Array.isArray(k) ? new Map(k.filter((x) => kv.has(x)).map((x) => [x, structuredClone(kv.get(x))])) : structuredClone(kv.get(k)); },
         async put(k, v) { for (const [a, b] of typeof k === "string" ? [[k, v]] : Object.entries(k)) kv.set(a, structuredClone(b)); },
         async delete(k) { kv.delete(k); },
+        async list({ prefix = "" } = {}) { return new Map([...kv].filter(([k]) => k.startsWith(prefix)).map(([k, v]) => [k, structuredClone(v)])); },
         async deleteAll() { kv = new Map(); db = new DatabaseSync(":memory:"); },
         async getAlarm() { return alarm; },
         async setAlarm(t) { alarm = t; },
@@ -369,6 +372,57 @@ test("x402 in the pool: configOf takes it, and checks every route has a price, p
     expect(() => configOf("shop", { repos: ["shop"], x402: { routes: { "GET /search": "$0.01" } } })).toThrow(/payTo/);
     expect(() => configOf("shop", { repos: ["shop"], x402: { payTo: ALICE, routes: { "search": "$0.01" } } })).toThrow(/METHOD/);
     expect(configOf("shop", { repos: ["shop"], x402: { payTo: ALICE, network: "eip155:8453", routes: { "GET /search": "$0.01" } } }).x402.network).toBe("eip155:8453");
+});
+
+test("a private app: what it seals is indexed decrypted, served only to its publishers, and its keys outlive a remove", async () => {
+    const net = memoryNetwork();
+    const [alice, indexer] = await Promise.all([net.client(), net.client()]);
+    const me = alice.getAddress().toLowerCase(), follow = [`${me}/me`];
+    expect(() => configOf("u-x", { repos: ["me"], private: true })).toThrow(/publishers are its readers/);
+    expect(() => configOf("u-x", { follow, private: true, publishView: "view" })).toThrow(/view/);
+    expect(() => configOf("u-x", { follow, private: true, x402: { payTo: ALICE, routes: { "GET /search": "$0.01" } } })).toThrow(/x402/);
+    expect(() => configOf("u-x", { follow, private: "yes" })).toThrow(/true or false/);
+
+    const env = poolEnv();
+    await call(env, "PUT", "/_pool/apps/u-x", { follow, private: true, publishPerDay: 5 });
+    const app = await env.APPS.instance("u-x");
+    // alice's records, sealed under the app's key for her repo (as its /publish seals them)
+    const s = sealer(repoKeys(MASTER_KEY, app.ctx.storage));
+    await alice.initRepo("me");
+    await alice.uploadBatch("me", [{ id: "plans", type: "note", payload: await s.seal(me, "me", "plans", { title: "secret garden plans" }) }]);
+    expect(isSealed((await indexer.engine.readRecord(me, "me", "plans")).payload)).toBe(true);
+    app.runOpts = { fangorn: indexer };
+    await app.alarm();
+    expect(await status(env, "u-x")).toMatchObject({ records: 1, embedded: 1, embedCache: null, lastError: null }); // not in the shared cache
+
+    const real = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+        const who = { "Bearer fgn_g_alice": me, "Bearer fgn_g_bob": "0x00000000000000000000000000000000000000b0" }[init?.headers?.authorization];
+        return new Response(JSON.stringify(who ? { address: who } : { error: "no such grant" }), { status: who ? 200 : 401, headers: { "content-type": "application/json" } });
+    };
+    const as = (token, url) => pool.fetch(new Request(url, { headers: token ? { authorization: `Bearer ${token}` } : {} }), env);
+    try {
+        expect((await as(null, "https://u-x.pool.test/view.json")).status).toBe(401);
+        expect((await as("fgn_nope", "https://u-x.pool.test/view.json")).status).toBe(401);
+        expect((await as("fgn_g_bob", "https://u-x.pool.test/view.json")).status).toBe(403);
+        expect((await as("fgn_g_bob", "https://u-x.pool.test/search?q=garden")).status).toBe(403);
+        expect((await as(null, "https://u-x.pool.test/api.json")).status).toBe(200); // what the app is stays public
+        expect((await (await as("fgn_g_alice", "https://u-x.pool.test/view.json")).json()).records.map((r) => r.payload)).toEqual([{ title: "secret garden plans" }]);
+        expect((await (await as("fgn_g_alice", "https://u-x.pool.test/search?q=garden")).json()).map((h) => h.id)).toEqual(["plans"]);
+        const mcp = await pool.fetch(new Request("https://u-x.pool.test/mcp", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) }), env);
+        expect(mcp.status).toBe(401);
+
+        // removed and made again (a personal app is, at sign-in): the repo's key is still there, so it reads as before
+        await call(env, "DELETE", "/_pool/apps/u-x");
+        await call(env, "PUT", "/_pool/apps/u-x", { follow, private: true, publishPerDay: 5 });
+        await app.alarm();
+        expect((await (await as("fgn_g_alice", "https://pool.workers.dev/apps/u-x/view.json")).json()).records.map((r) => r.payload)).toEqual([{ title: "secret garden plans" }]);
+    } finally { globalThis.fetch = real; }
+
+    // MCP get reads the record live, and opens it with the app's sealer
+    const got = await BASE.get.run({ publisher: me, repo: "me", id: "plans" }, { fangorn: indexer, gateway: "https://g", sealer: s });
+    expect(got.payload).toEqual({ title: "secret garden plans" });
+    expect(isSealed((await BASE.get.run({ publisher: me, repo: "me", id: "plans" }, { fangorn: indexer, gateway: "https://g" })).payload)).toBe(true);
 });
 
 test("an environment's own fangorn.network: apps call it for grants, link to it for connect; health reports it", async () => {

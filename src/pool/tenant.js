@@ -6,6 +6,8 @@ import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { allRules } from "../core/validate.js";
 import { ORIGIN_HEADER } from "../indexer/env.js";
 import { routesOf } from "../indexer/paywall.js";
+import { aesKeyOf, sealer } from "../core/seal.js";
+import { readersOf } from "../indexer/env.js";
 
 /** How often each app runs its update (src/pool/index.js): the per-app Worker's cron interval. */
 export const RUN_EVERY = 60_000;
@@ -15,7 +17,7 @@ export const NAME = /^[a-z0-9](?:[a-z0-9-]{0,56}[a-z0-9])?$/;
 /** Names no app gets: hostnames the zone uses for other things, and the pool's own. */
 export const RESERVED = new Set(["pool", "www", "api", "app", "docs", "mcp", "registry", "registry-sepolia", "ipfs", "ipfs-test", "mail", "admin", "status"]);
 
-const FIELDS = new Set(["name", "network", "follow", "repos", "publishers", "instructions", "types", "schema", "publishView", "publishPerDay", "grantPerDay", "x402"]);
+const FIELDS = new Set(["name", "network", "follow", "repos", "publishers", "instructions", "types", "schema", "publishView", "publishPerDay", "grantPerDay", "x402", "private"]);
 
 /**
  * An app's config as the pool takes it, or throws saying why not. What the pool doesn't run yet:
@@ -24,6 +26,8 @@ const FIELDS = new Set(["name", "network", "follow", "repos", "publishers", "ins
  *  - ASSETS and custom MCP tools: per-deploy things.
  * `x402` (src/indexer/paywall.js) is checked here: every route needs a price, a payTo and a network (its own, x402's, or
  * the app's chain).
+ * `private: true` seals what's published through the app (src/core/seal.js) and serves it only to the publishers it
+ * follows (src/indexer/index.js). Not with publishView (the view would publish it decrypted), nor x402 yet.
  * `name` defaults to the app's name in the pool.
  */
 export function configOf(name, input) {
@@ -47,6 +51,10 @@ export function configOf(name, input) {
             throw new Error("config: x402 is { payTo, network?, facilitator?, routes: { \"METHOD /path\": price } }");
         try { routesOf(input.x402, `eip155:${SupportedNetworks[net].chain.id}`); } catch (e) { throw new Error(`config: ${e.message}`); }
     }
+    if (input.private != null && typeof input.private !== "boolean") throw new Error("config: private is true or false");
+    if (input.private && !readersOf(input).length) throw new Error("config: a private app follows <publisher>/<repo> patterns: its publishers are its readers");
+    if (input.private && input.publishView) throw new Error("config: a private app doesn't publish a view (it would be decrypted)");
+    if (input.private && input.x402) throw new Error("config: a private app can't sell its reads yet (private with x402)");
     return { ...input, name: input.name ?? name, network: net };
 }
 
@@ -69,12 +77,53 @@ export async function openKey(master, sealed) {
     return new TextDecoder().decode(await crypto.subtle.decrypt({ name: "AES-GCM", iv }, await aesKey(master), ct));
 }
 
+// A private app's repo keys: one random 32-byte key per publisher/repo, kept in the app's storage under
+// `repokey:<publisher>/<repo>`, sealed under MASTER_KEY like the gas key. Made on the first publish into the repo.
+// ponytail: MASTER_KEY can't rotate without re-sealing these (and the gas keys); version them when it must.
+/** `keyFor` for src/core/seal.js's sealer, over a Durable Object's `storage`. One key per repo even with publishes at once. */
+export function repoKeys(master, storage) {
+    const keys = new Map(); // name → Promise<CryptoKey>: keys found, or being made
+    const read = async (name) => {
+        const sealed = await storage.get(name);
+        if (!sealed) return null;
+        const [iv, ct] = sealed.split(".").map(unb64);
+        return aesKeyOf(new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv }, await aesKey(master), ct)));
+    };
+    const make = async (name) => {
+        const had = await read(name);
+        if (had) return had;
+        const raw = crypto.getRandomValues(new Uint8Array(32)), iv = crypto.getRandomValues(new Uint8Array(12));
+        const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await aesKey(master), raw));
+        await storage.put(name, `${b64(iv)}.${b64(ct)}`);
+        return aesKeyOf(raw);
+    };
+    return async (publisher, repo, { create = false } = {}) => {
+        const name = `repokey:${publisher.toLowerCase()}/${repo}`;
+        if (keys.has(name)) return keys.get(name);
+        if (!create) {
+            const key = await read(name);
+            if (key && !keys.has(name)) keys.set(name, Promise.resolve(key));
+            return key;
+        }
+        const p = make(name); // set before any await: a second publish at once waits on this one
+        keys.set(name, p);
+        p.catch(() => keys.delete(name));
+        return p;
+    };
+}
+
+/** A private app's sealer (src/core/seal.js), or undefined for any other app. */
+export const sealerOf = (config, master, storage) => (config.private ? sealer(repoKeys(master, storage)) : undefined);
+
 /**
- * The env src/indexer/index.js runs one app with: the pool's AI, the app's CONFIG, DB and INDEXER_KEY, and EMBED_CACHE
- * (`({ model, prompt }) → cache`, src/pool/embeds.js) when the pool has one.
+ * The env src/indexer/index.js runs one app with: the pool's AI, the app's CONFIG, DB and INDEXER_KEY, EMBED_CACHE
+ * (`({ model, prompt }) → cache`, src/pool/embeds.js) when the pool has one and the app isn't private, and SEALER
+ * (src/core/seal.js) when it is.
  */
-export const appEnv = (env, { config, db, key, embedCache }) => ({
-    AI: env.AI, CONFIG: config, DB: db, INDEXER_KEY: key, ...(embedCache && { EMBED_CACHE: embedCache }),
+export const appEnv = (env, { config, db, key, embedCache, sealer }) => ({
+    AI: env.AI, CONFIG: config, DB: db, INDEXER_KEY: key, ...(sealer && { SEALER: sealer }),
+    // A private app's texts stay out of the shared embedding cache: a vector says something about its text.
+    ...(embedCache && !config.private && { EMBED_CACHE: embedCache }),
     ...(env.FANGORN_URL && { FANGORN_URL: env.FANGORN_URL }), ...(env.DEPLOYMENT && { DEPLOYMENT: env.DEPLOYMENT }),
 });
 

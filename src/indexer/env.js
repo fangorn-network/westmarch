@@ -17,3 +17,12 @@ export const ORIGIN_HEADER = "x-westmarch-origin";
 
 /** The fangorn.network this deployment's grants come from: FANGORN_URL (an environment's own, e.g. staging), else production. */
 export const fangornUrl = (env) => (env.FANGORN_URL || FANGORN).replace(/\/$/, "");
+
+/**
+ * Who may read a private app (CONFIG.private): the publishers its follow patterns name (<0x address>/<repo>) and
+ * CONFIG.publishers, lowercase. A personal app's is its owner alone.
+ */
+export const readersOf = (config) => [...new Set([
+    ...(config.follow ?? []).map((p) => String(p).split("/")[0]),
+    ...(config.publishers ?? []),
+].map((a) => String(a).toLowerCase()).filter((a) => /^0x[0-9a-f]{40}$/.test(a)))];

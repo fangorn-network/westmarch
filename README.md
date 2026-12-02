@@ -196,7 +196,7 @@ src/
   node/      local runtime and CLIs: runner, stdio MCP, sandbox, the apps control-plane client
   testing/   fakes for tests (in-memory D1, embedder, a DurableObject stand-in)
 deploy/      deploy.sh (one dedicated Worker), seed.js, example wrangler configs
-docs/        API.md and openapi.yaml: the HTTP and MCP API every deployment serves
+docs/        API.md and openapi.yaml: the HTTP and MCP API every deployment serves; SKILLS.md: skills as records
 examples/    runnable demos on the sandbox
 plugins/     the Claude Code plugins: fangorn-index (MCP + skill), fangorn-builder (skill)
 ```

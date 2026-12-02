@@ -279,6 +279,7 @@ The Worker's `CONFIG` var. In the ops repo, one `apps.json` entry per app, with 
 | `schema` | object \| string | no | The base: a JSON Schema (2020-12) every payload must match, whatever its type, inline or as its CID (inlined at deploy). A type's `schema` takes the same forms |
 | `rules` | rule \| rule[] | no | The base checks, run on every record. A rule is `{ "check": "<publisher>/<repo>/<id>", "with": { …params } }`, or a bundle's CID. A type's `rules` take the same form and run after these. See [Checks](#checks) |
 | `x402` | object | no | Prices: `{ payTo, network?, facilitator?, routes }`. `routes` maps `"METHOD /path"` to a price (`"$0.01"`) or `{ price, description?, payTo?, network? }`. `network` is CAIP-2 (default: `network`'s chain, e.g. `eip155:84532`); `facilitator` defaults to `https://x402.org/facilitator`. See [Payment](#payment) |
+| `private` | boolean | no | Pool only. Records published through the app are sealed (AES-256-GCM, one key per publisher/repo, held by the app) before they reach storage or the chain, indexed decrypted, and served only to the publishers `follow` names: every route but `/api.json` and `/publish` needs a fangorn.network token (`Authorization: Bearer`) whose address is one of them, else `401`/`403`. MCP `get` returns the record and its file decrypted (a sealed file has no usable gateway url). Needs `follow` with publisher addresses; not with `publishView` or `x402` (yet). The app's texts stay out of the pool's shared embedding cache |
 
 ### Checks
 
@@ -436,7 +437,7 @@ At most 5 MB decoded. Its CID is set as `payload.src`, overwriting any given one
 - **Owners.** With `x-westmarch-owner: 0x…` as well (a front end acting for a person), `/_pool/apps` is only that owner's: the list is theirs, a new app becomes theirs, and any other app is `404`. `APPS_PER_OWNER` (default 3) caps how many they have (`409` past it). Without the header, an operator sees and changes every app, and an update keeps an app's owner.
 - **Hostnames.** `PUT …?hostname=none` makes none: the app is reached only by path (through a front end).
 - **Names.** Lowercase letters, digits and dashes, up to 58, and not reserved (`pool`, `www`, `registry`, …). Else `400`.
-- **Config.** A [`Config`](#config), minus `rules` and `index`, which the pool doesn't run. `x402` is checked (every route needs a price, a `payTo` and a network). Schemas must be inline JSON Schema. Following `*` is the registry's job. A config the pool won't take is a `400` saying why. `name` defaults to the app's name.
+- **Config.** A [`Config`](#config), minus `rules` and `index`, which the pool doesn't run. `private` is the pool's alone. Removing an app keeps a private app's repo keys, so the same app made again still reads what it sealed. `x402` is checked (every route needs a price, a `payTo` and a network). Schemas must be inline JSON Schema. Following `*` is the registry's job. A config the pool won't take is a `400` saying why. `name` defaults to the app's name.
 - **Errors.** An unknown app is `404`. Every error body is an [`Error`](#error).
 - **Path routing.** An app reached by path is told its public base in the `x-westmarch-origin` header, so its [`Manifest`](#manifest) URLs carry the path. The pool sets that header itself and drops any a client sends.
 

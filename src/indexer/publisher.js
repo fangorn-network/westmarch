@@ -143,9 +143,11 @@ async function pinned(fangorn, payload, pin, { owner, repo }) {
  * bill. `pin` names payload keys whose references are pinned. See docs/API.md.
  * `check(record, { publisher, repo, file })` → null | reason (src/core/validate.js): the app's format and validator, as its
  * index applies them, run on each record as it would land, before any gas; a reason is a 422.
+ * `sealer` (src/core/seal.js, a private app's): each payload is checked as sent, then sealed before it's committed, and
+ * a file is sealed before it's uploaded, so only ciphertext reaches storage and the chain. The answer is as unsealed.
  * Throws an Error with an HTTP `status`.
  */
-export async function publish({ fangorn, config, meta, check, base = FANGORN, domain, relay }, token, body = {}) {
+export async function publish({ fangorn, config, meta, check, base = FANGORN, domain, relay, sealer }, token, body = {}) {
     const names = reposOf(config);
     if (!config.publishPerDay) throw fail(404, "this app doesn't publish");
     const many = Array.isArray(body.commits);
@@ -182,7 +184,8 @@ export async function publish({ fangorn, config, meta, check, base = FANGORN, do
     for (const c of commits) c.records = await Promise.all(c.records.map(async (r) => ({ ...r, payload: await pinned(fangorn, r.payload ?? {}, c.pin, { owner, repo: c.repo }) })));
     if (bytes) {
         const r = commits[0].records[0], json = "json" in file;
-        r.payload.src = await fangorn.getStorage().putFile(bytes, json ? `${r.id}.json` : r.id);
+        const stored = sealer ? await sealer.sealFile(publisher, commits[0].repo, r.id, bytes) : bytes;
+        r.payload.src = await fangorn.getStorage().putFile(stored, json && !sealer ? `${r.id}.json` : r.id);
         if (json) delete r.payload.mime; // a file without mime is JSON
         else r.payload.mime = file.mime;
     }
@@ -192,7 +195,9 @@ export async function publish({ fangorn, config, meta, check, base = FANGORN, do
         const reason = await check(r, { publisher, repo: c.repo, file: bytes ?? undefined });
         if (reason) throw fail(422, many || c.records.length > 1 ? `${c.repo}/${r.id}: ${reason}` : reason);
     }
-    const out = await publishAllAs({ fangorn, owner, signAll: batchSignerFor(token, base), domain, relay }, commits.map(({ repo, records }) => ({ repo, records })));
+    const landing = !sealer ? commits : await Promise.all(commits.map(async ({ repo, records }) =>
+        ({ repo, records: await Promise.all(records.map(async (r) => ({ ...r, payload: await sealer.seal(publisher, repo, r.id, r.payload) }))) })));
+    const out = await publishAllAs({ fangorn, owner, signAll: batchSignerFor(token, base), domain, relay }, landing.map(({ repo, records }) => ({ repo, records })));
     await meta.set(day, used + commits.length);
     if (!many && !body.records) {
         const r = commits[0].records[0];

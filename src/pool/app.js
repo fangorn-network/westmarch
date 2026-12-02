@@ -6,7 +6,7 @@ import { indexer, update } from "../indexer/index.js";
 import { SCHEMA } from "../search/d1.js";
 import { d1OfSql } from "./sql.js";
 import { embedCache } from "./embeds.js";
-import { appEnv, configOf, newKey, openKey, RUN_EVERY } from "./tenant.js";
+import { appEnv, configOf, newKey, openKey, sealerOf, RUN_EVERY } from "./tenant.js";
 import { gasStation, publishes } from "./control.js";
 
 const GAS_EVERY = 15 * 60_000;
@@ -57,7 +57,9 @@ export class App extends DurableObject {
         const [config, sealed] = await Promise.all([this.ctx.storage.get("config"), this.ctx.storage.get("key")]);
         if (!config) return null;
         const store = embedsOf(this.env);
-        const env = appEnv(this.env, { config, db: this.db, key: await openKey(this.env.MASTER_KEY, sealed), embedCache: store && ((o) => embedCache(store, o)) });
+        // One sealer per object, so its repo keys are read once; a config that turns private (or back) gets a new one.
+        if (Boolean(config.private) !== Boolean(this.sealer)) this.sealer = sealerOf(config, this.env.MASTER_KEY, this.ctx.storage);
+        const env = appEnv(this.env, { config, db: this.db, key: await openKey(this.env.MASTER_KEY, sealed), embedCache: store && ((o) => embedCache(store, o)), sealer: this.sealer });
         return { ...env, AI: this.meteredAI() };
     }
 
@@ -133,10 +135,13 @@ export class App extends DurableObject {
         };
     }
 
-    // Removes all alarms and storage values
+    // Removes all alarms and storage values, except a private app's repo keys: without them what it sealed never opens
+    // again, so the same app made again (a personal app is, at sign-in) reads its repos as before.
     async remove() {
+        const keys = await this.ctx.storage.list({ prefix: "repokey:" });
         await this.ctx.storage.deleteAlarm();
         await this.ctx.storage.deleteAll();
+        if (keys.size) await this.ctx.storage.put(Object.fromEntries(keys));
         this.usage = blankUsage();
     }
 

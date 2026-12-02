@@ -122,8 +122,10 @@ export async function* changesSince(engine, { from, to, after = null }, held) {
  * or null. With a gate, a record is served (rows, search, embedding, allows) only once it has a verdict, for its current
  * CID and its type's checker, that let it in: a new record, a changed one, or every one of a type whose checks changed
  * waits for checkMissing.
+ * `open(publisher, repo, id, payload) → payload`: a private app's sealer's (src/core/seal.js), so what it indexes and
+ * serves is the decrypted payload.
  */
-export function d1Index({ db, fangorn, gate = null, perRun = CHANGES_PER_RUN }) {
+export function d1Index({ db, fangorn, gate = null, perRun = CHANGES_PER_RUN, open }) {
     const getMeta = async (k) => { const r = await db.prepare("SELECT v FROM meta WHERE k = ?").bind(k).first(); return r && JSON.parse(r.v); };
     const setMeta = (k, v) => db.prepare("INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v").bind(k, json(v));
     let pending = [];
@@ -194,8 +196,10 @@ export function d1Index({ db, fangorn, gate = null, perRun = CHANGES_PER_RUN }) 
                     if (cid) puts.push([id, cid]);
                     else staged.push({ publisher: p, repo, id });
                 }
-                if (puts.length) for (const r of await engine.getRecords(puts, engine.hexToRootCid(to)))
-                    staged.push({ publisher: p, repo, id: r.id, cid: r.cid, type: r.type ?? null, payload: json(r.payload), text: textOf(r.payload) });
+                if (puts.length) for (const r of await engine.getRecords(puts, engine.hexToRootCid(to))) {
+                    const payload = open ? await open(p, repo, r.id, r.payload) : r.payload;
+                    staged.push({ publisher: p, repo, id: r.id, cid: r.cid, type: r.type ?? null, payload: json(payload), text: textOf(payload) });
+                }
                 if (at) break;
                 done.push(key);
             }
