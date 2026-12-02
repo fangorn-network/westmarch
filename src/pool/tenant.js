@@ -7,7 +7,6 @@ import { allRules } from "../core/validate.js";
 import { ORIGIN_HEADER } from "../indexer/env.js";
 import { routesOf } from "../indexer/paywall.js";
 import { sealer } from "../core/seal.js";
-import { readersOf } from "../indexer/env.js";
 
 /** How often each app runs its update (src/pool/index.js): the per-app Worker's cron interval. */
 export const RUN_EVERY = 60_000;
@@ -26,8 +25,8 @@ const FIELDS = new Set(["name", "network", "follow", "repos", "publishers", "ins
  *  - ASSETS and custom MCP tools: per-deploy things.
  * `x402` (src/indexer/paywall.js) is checked here: every route needs a price, a payTo and a network (its own, x402's, or
  * the app's chain).
- * `private: true` seals what's published through the app (src/core/seal.js) and serves it only to the publishers it
- * follows (src/indexer/index.js). Not with publishView (the view would publish it decrypted), nor x402 yet.
+ * `private: true` seals what's published through the app (src/core/seal.js) and serves it only to its owner
+ * (src/indexer/index.js): the pool refuses one without an owner (src/pool/app.js). Not with publishView (the view would publish it decrypted), nor x402 yet.
  * `name` defaults to the app's name in the pool.
  */
 export function configOf(name, input) {
@@ -52,7 +51,6 @@ export function configOf(name, input) {
         try { routesOf(input.x402, `eip155:${SupportedNetworks[net].chain.id}`); } catch (e) { throw new Error(`config: ${e.message}`); }
     }
     if (input.private != null && typeof input.private !== "boolean") throw new Error("config: private is true or false");
-    if (input.private && !readersOf(input).length) throw new Error("config: a private app follows <publisher>/<repo> patterns: its publishers are its readers");
     if (input.private && input.publishView) throw new Error("config: a private app doesn't publish a view (it would be decrypted)");
     if (input.private && input.x402) throw new Error("config: a private app can't sell its reads yet (private with x402)");
     return { ...input, name: input.name ?? name, network: net };
@@ -124,10 +122,10 @@ export const sealerOf = (config, master, storage, network) => (config.private ? 
 /**
  * The env src/indexer/index.js runs one app with: the pool's AI, the app's CONFIG, DB and INDEXER_KEY, EMBED_CACHE
  * (`({ model, prompt }) → cache`, src/pool/embeds.js) when the pool has one and the app isn't private, and SEALER
- * (src/core/seal.js) when it is.
+ * (src/core/seal.js) and OWNER (its one reader) when it is.
  */
-export const appEnv = (env, { config, db, key, embedCache, sealer }) => ({
-    AI: env.AI, CONFIG: config, DB: db, INDEXER_KEY: key, ...(sealer && { SEALER: sealer }),
+export const appEnv = (env, { config, db, key, embedCache, sealer, owner }) => ({
+    AI: env.AI, CONFIG: config, DB: db, INDEXER_KEY: key, ...(sealer && { SEALER: sealer, OWNER: owner }),
     // A private app's texts stay out of the shared embedding cache: a vector says something about its text.
     ...(embedCache && !config.private && { EMBED_CACHE: embedCache }),
     ...(env.FANGORN_URL && { FANGORN_URL: env.FANGORN_URL }), ...(env.DEPLOYMENT && { DEPLOYMENT: env.DEPLOYMENT }),

@@ -39,7 +39,7 @@ import { publishView } from "../core/view.js";
 import { mcpCall, BASE, REPOS_INSTRUCTIONS } from "./mcp.js";
 import { publish, grantOf, FANGORN } from "./publisher.js";
 import { checkerOf, fileOf, gatesOf, listOf } from "../core/validate.js";
-import { networkOf, fangornOf, fangornUrl, readersOf, ORIGIN_HEADER } from "./env.js";
+import { networkOf, fangornOf, fangornUrl, ORIGIN_HEADER } from "./env.js";
 import { paywallFor, NO_CHARGE, PAYMENT_HEADERS, FACILITATOR } from "./paywall.js";
 
 // Re-exported: these were defined here, and apps import them from "@fangorn-network/westmarch/worker".
@@ -71,16 +71,21 @@ const encode = (env, prompt) => async (texts) =>
     (await env.AI.run(AI_MODEL, { text: texts.map((t) => prompt + t) })).data.map((v) => matryoshka(v));
 const CORS = { "access-control-allow-origin": "*", "access-control-allow-headers": `content-type, authorization, mcp-protocol-version, ${PAYMENT_HEADERS.request}`, "access-control-allow-methods": "GET, POST", "access-control-expose-headers": PAYMENT_HEADERS.expose };
 const json = (v, status = 200) => new Response(JSON.stringify(v), { status, headers: { "content-type": "application/json", "access-control-allow-origin": "*" } });
-// A private app (CONFIG.private) answers only its readers (env.js readersOf): the bearer is their fangorn.network token
-// (a Fangorn token or an app grant: /api/grant says whose it is). /api.json stays open, so a client can see what the app
-// is; /publish checks its own grant. Whose a token is, is kept a minute per isolate, so a session's calls ask once.
+// A private app (CONFIG.private) answers only its owner (env.OWNER, set by the pool), with their own Fangorn token as the
+// bearer: /api/grant must say it's a global token (kind "global") with the `me` scope (one listing no scopes is from
+// before them, and has all). An app grant isn't taken, even the owner's: the person
+// gave it to some app for that app's repos, and that app mustn't read this one with it. /api.json stays open, so a client
+// can see what the app is; /publish checks its own grant. Whose a token is, is kept a minute per isolate (so a revoked
+// token reads for up to a minute more).
 const OPEN_TO_ALL = new Set(["/api.json", "/publish"]);
 const GRANT_TTL = 60_000;
 const whose = new Map();
-async function readerOf(token, base) {
+async function ownTokenOf(token, base) {
     const key = `${base} ${token}`, hit = whose.get(key);
     if (hit && hit.until > Date.now()) return hit.address;
-    const address = (await grantOf(token, base).catch(() => null))?.address?.toLowerCase() ?? null;
+    const g = await grantOf(token, base).catch(() => null);
+    const own = g?.kind === "global" && typeof g.address === "string" && (!Array.isArray(g.scopes) || g.scopes.includes("me"));
+    const address = own ? g.address.toLowerCase() : null;
     if (whose.size > 1000) whose.clear();
     whose.set(key, { address, until: Date.now() + GRANT_TTL });
     return address;
@@ -89,10 +94,10 @@ async function readerOf(token, base) {
 async function privateGate(req, env) {
     if (req.method === "OPTIONS" || OPEN_TO_ALL.has(new URL(req.url).pathname)) return null;
     const token = req.headers.get("authorization")?.match(/^Bearer\s+(\S+)/i)?.[1];
-    if (!token) return json({ error: "this app is private: send your fangorn.network token as the bearer" }, 401);
-    const address = await readerOf(token, fangornUrl(env));
-    if (!address) return json({ error: "that token isn't a fangorn.network grant: make one at fangorn.network" }, 401);
-    if (!readersOf(env.CONFIG).includes(address)) return json({ error: "this app is private to its publishers" }, 403);
+    if (!token) return json({ error: "this app is private: send your Fangorn token as the bearer" }, 401);
+    const address = await ownTokenOf(token, fangornUrl(env));
+    if (!address) return json({ error: "this app is private: it takes your own Fangorn token (fgn_g_…, from fangorn.network), not an app's grant" }, 401);
+    if (!env.OWNER || address !== env.OWNER) return json({ error: "this app is private to its owner" }, 403);
     return null;
 }
 

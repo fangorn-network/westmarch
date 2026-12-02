@@ -378,13 +378,16 @@ test("a private app: what it seals is indexed decrypted, served only to its publ
     const net = memoryNetwork();
     const [alice, indexer] = await Promise.all([net.client(), net.client()]);
     const me = alice.getAddress().toLowerCase(), follow = [`${me}/me`];
-    expect(() => configOf("u-x", { repos: ["me"], private: true })).toThrow(/publishers are its readers/);
     expect(() => configOf("u-x", { follow, private: true, publishView: "view" })).toThrow(/view/);
     expect(() => configOf("u-x", { follow, private: true, x402: { payTo: ALICE, routes: { "GET /search": "$0.01" } } })).toThrow(/x402/);
     expect(() => configOf("u-x", { follow, private: "yes" })).toThrow(/true or false/);
 
     const env = poolEnv();
-    await call(env, "PUT", "/_pool/apps/u-x", { follow, private: true, publishPerDay: 5 });
+    const asOwner = (method, path, body, who = me) => pool.fetch(new Request(`https://pool.workers.dev${path}`, {
+        method, headers: { authorization: `Bearer ${ADMIN_TOKEN}`, "x-westmarch-owner": who, "content-type": "application/json" }, ...(body && { body: JSON.stringify(body) }),
+    }), env);
+    expect((await call(env, "PUT", "/_pool/apps/u-y", { follow, private: true })).status).toBe(400); // no owner: no one could read it
+    expect((await asOwner("PUT", "/_pool/apps/u-x", { follow, private: true, publishPerDay: 5 })).status).toBe(200);
     const app = await env.APPS.instance("u-x");
     // alice's records, sealed under the app's key for her repo (as its /publish seals them)
     const s = sealer(repoKeys(MASTER_KEY, app.ctx.storage, (await import("@fangorn-network/sdk")).SupportedNetworks.baseSepolia));
@@ -399,13 +402,22 @@ test("a private app: what it seals is indexed decrypted, served only to its publ
 
     const real = globalThis.fetch;
     globalThis.fetch = async (url, init) => {
-        const who = { "Bearer fgn_g_alice": me, "Bearer fgn_g_bob": "0x00000000000000000000000000000000000000b0" }[init?.headers?.authorization];
-        return new Response(JSON.stringify(who ? { address: who } : { error: "no such grant" }), { status: who ? 200 : 401, headers: { "content-type": "application/json" } });
+        const grant = {
+            "Bearer fgn_g_alice": { address: me, kind: "global" },
+            "Bearer fgn_g_bob": { address: "0x00000000000000000000000000000000000000b0", kind: "global" },
+            "Bearer fgn_alice_other_app": { address: me, app: "https://other.app", repos: ["stuff"] }, // alice's grant to another app
+            "Bearer fgn_g_alice_data": { address: me, kind: "global", scopes: ["me"] },
+            "Bearer fgn_g_alice_noread": { address: me, kind: "global", scopes: ["apps"] },
+        }[init?.headers?.authorization];
+        return new Response(JSON.stringify(grant ?? { error: "no such grant" }), { status: grant ? 200 : 401, headers: { "content-type": "application/json" } });
     };
     const as = (token, url) => pool.fetch(new Request(url, { headers: token ? { authorization: `Bearer ${token}` } : {} }), env);
     try {
         expect((await as(null, "https://u-x.pool.test/view.json")).status).toBe(401);
         expect((await as("fgn_nope", "https://u-x.pool.test/view.json")).status).toBe(401);
+        expect((await as("fgn_alice_other_app", "https://u-x.pool.test/view.json")).status).toBe(401); // the owner's address, but another app's grant
+        expect((await as("fgn_g_alice_data", "https://u-x.pool.test/view.json")).status).toBe(200); // a "Your data" token reads
+        expect((await as("fgn_g_alice_noread", "https://u-x.pool.test/view.json")).status).toBe(401); // a token without me doesn't
         expect((await as("fgn_g_bob", "https://u-x.pool.test/view.json")).status).toBe(403);
         expect((await as("fgn_g_bob", "https://u-x.pool.test/search?q=garden")).status).toBe(403);
         expect((await as(null, "https://u-x.pool.test/api.json")).status).toBe(200); // what the app is stays public
@@ -415,8 +427,8 @@ test("a private app: what it seals is indexed decrypted, served only to its publ
         expect(mcp.status).toBe(401);
 
         // removed and made again (a personal app is, at sign-in): the repo's key is still there, so it reads as before
-        await call(env, "DELETE", "/_pool/apps/u-x");
-        await call(env, "PUT", "/_pool/apps/u-x", { follow, private: true, publishPerDay: 5 });
+        await asOwner("DELETE", "/_pool/apps/u-x");
+        await asOwner("PUT", "/_pool/apps/u-x", { follow, private: true, publishPerDay: 5 });
         await app.alarm();
         expect((await (await as("fgn_g_alice", "https://pool.workers.dev/apps/u-x/view.json")).json()).records.map((r) => r.payload)).toEqual([{ title: "secret garden plans" }]);
     } finally { globalThis.fetch = real; }

@@ -55,19 +55,25 @@ export class App extends DurableObject {
 
     /** The env index.js runs this app with, or null when it isn't configured. */
     async appEnv() {
-        const [config, sealed] = await Promise.all([this.ctx.storage.get("config"), this.ctx.storage.get("key")]);
+        const [config, sealed, owner] = await Promise.all([this.ctx.storage.get("config"), this.ctx.storage.get("key"), this.ctx.storage.get("owner")]);
         if (!config) return null;
         const store = embedsOf(this.env);
         // One sealer per object, so its repo keys are read once; a config that turns private (or back) gets a new one.
         if (Boolean(config.private) !== Boolean(this.sealer))
             this.sealer = sealerOf(config, this.env.MASTER_KEY, this.ctx.storage, networkOf({ CONFIG: config, DEPLOYMENT: this.env.DEPLOYMENT }));
-        const env = appEnv(this.env, { config, db: this.db, key: await openKey(this.env.MASTER_KEY, sealed), embedCache: store && ((o) => embedCache(store, o)), sealer: this.sealer });
+        const env = appEnv(this.env, { config, db: this.db, key: await openKey(this.env.MASTER_KEY, sealed), embedCache: store && ((o) => embedCache(store, o)), sealer: this.sealer, owner });
         return { ...env, AI: this.meteredAI() };
     }
 
-    /** Create or update. A new app gets a gas key and its first run now; a changed config re-indexes on the next run. */
-    async configure(name, input) {
+    /**
+     * Create or update. A new app gets a gas key and its first run now; a changed config re-indexes on the next run.
+     * `owner` (the wallet the pool's directory has for it, src/pool/admin.js) is kept once set: a private app's one reader.
+     */
+    async configure(name, input, { owner } = {}) {
         const config = configOf(name, input);
+        const had = await this.ctx.storage.get("owner");
+        if (config.private && !had && !owner) throw new Error("config: a private app needs an owner (x-westmarch-owner): its only reader");
+        if (owner && !had) await this.ctx.storage.put("owner", owner.toLowerCase());
         this.ctx.storage.sql.exec(SCHEMA); // again after a remove: deleteAll drops the tables
         if (!(await this.ctx.storage.get("usage"))) { this.usage = blankUsage(); await this.saveUsage(); }
         if (!(await this.ctx.storage.get("key"))) {
