@@ -58,9 +58,13 @@ export class App extends DurableObject {
         const [config, sealed, owner] = await Promise.all([this.ctx.storage.get("config"), this.ctx.storage.get("key"), this.ctx.storage.get("owner")]);
         if (!config) return null;
         const store = embedsOf(this.env);
-        // One sealer per object, so its repo keys are read once; a config that turns private (or back) gets a new one.
-        if (Boolean(config.private) !== Boolean(this.sealer))
+        // One sealer per object, so its repo keys are read once; a new config (private or not, what it follows) gets a
+        // new one.
+        const sealerFor = JSON.stringify(config);
+        if (this.sealerFor !== sealerFor) {
             this.sealer = sealerOf(config, this.env.MASTER_KEY, this.ctx.storage, networkOf({ CONFIG: config, DEPLOYMENT: this.env.DEPLOYMENT }));
+            this.sealerFor = sealerFor;
+        }
         const env = appEnv(this.env, { config, db: this.db, key: await openKey(this.env.MASTER_KEY, sealed), embedCache: store && ((o) => embedCache(store, o)), sealer: this.sealer, owner });
         return { ...env, AI: this.meteredAI() };
     }
@@ -71,9 +75,19 @@ export class App extends DurableObject {
      */
     async configure(name, input, { owner } = {}) {
         const config = configOf(name, input);
-        const had = await this.ctx.storage.get("owner");
-        if (config.private && !had && !owner) throw new Error("config: a private app needs an owner (x-westmarch-owner): its only reader");
-        if (owner && !had) await this.ctx.storage.put("owner", owner.toLowerCase());
+        const had = await this.ctx.storage.get("owner"), who = had ?? owner?.toLowerCase();
+        if (config.private && !who) throw new Error("config: a private app needs an owner (x-westmarch-owner): its only reader");
+        if (owner && !had) {
+            await this.ctx.storage.put("owner", who);
+            // The keys a removed app left (remove keeps them, so its owner can make it again) are its owner's to read
+            // with. Anyone else taking the name starts with none: otherwise following the same repos would read them.
+            const keysOwner = await this.ctx.storage.get("keysOwner");
+            if (keysOwner && keysOwner !== who) {
+                const left = [...(await this.ctx.storage.list({ prefix: "repokey:" })).keys()];
+                if (left.length) await this.ctx.storage.delete(left);
+            }
+            await this.ctx.storage.delete("keysOwner");
+        }
         this.ctx.storage.sql.exec(SCHEMA); // again after a remove: deleteAll drops the tables
         if (!(await this.ctx.storage.get("usage"))) { this.usage = blankUsage(); await this.saveUsage(); }
         if (!(await this.ctx.storage.get("key"))) {
@@ -143,13 +157,14 @@ export class App extends DurableObject {
         };
     }
 
-    // Removes all alarms and storage values, except a private app's repo keys: without them what it sealed never opens
-    // again, so the same app made again (a personal app is, at sign-in) reads its repos as before.
+    // Removes all alarms and storage values, except a private app's repo keys and whose they were: without them what it
+    // sealed never opens again, so the same owner making it again (a personal app is, at sign-in) reads it as before.
+    // Someone else taking the name gets none of them (configure).
     async remove() {
-        const keys = await this.ctx.storage.list({ prefix: "repokey:" });
+        const keys = await this.ctx.storage.list({ prefix: "repokey:" }), owner = await this.ctx.storage.get("owner");
         await this.ctx.storage.deleteAlarm();
         await this.ctx.storage.deleteAll();
-        if (keys.size) await this.ctx.storage.put(Object.fromEntries(keys));
+        if (keys.size) await this.ctx.storage.put({ ...Object.fromEntries(keys), ...(owner && { keysOwner: owner }) });
         this.usage = blankUsage();
     }
 

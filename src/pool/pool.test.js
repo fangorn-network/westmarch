@@ -47,7 +47,7 @@ async function doStorage() {
         },
         async get(k) { return Array.isArray(k) ? new Map(k.filter((x) => kv.has(x)).map((x) => [x, structuredClone(kv.get(x))])) : structuredClone(kv.get(k)); },
         async put(k, v) { for (const [a, b] of typeof k === "string" ? [[k, v]] : Object.entries(k)) kv.set(a, structuredClone(b)); },
-        async delete(k) { kv.delete(k); },
+        async delete(k) { for (const x of Array.isArray(k) ? k : [k]) kv.delete(x); },
         async list({ prefix = "" } = {}) { return new Map([...kv].filter(([k]) => k.startsWith(prefix)).map(([k, v]) => [k, structuredClone(v)])); },
         async deleteAll() { kv = new Map(); db = new DatabaseSync(":memory:"); },
         async getAlarm() { return alarm; },
@@ -387,10 +387,15 @@ test("a private app: what it seals is indexed decrypted, served only to its publ
         method, headers: { authorization: `Bearer ${ADMIN_TOKEN}`, "x-westmarch-owner": who, "content-type": "application/json" }, ...(body && { body: JSON.stringify(body) }),
     }), env);
     expect((await call(env, "PUT", "/_pool/apps/u-y", { follow, private: true })).status).toBe(400); // no owner: no one could read it
+    // it may follow other publishers: they publish into it, and its owner reads (and later sells) what they publish
+    const BOB = "0x00000000000000000000000000000000000000b0";
+    expect((await asOwner("PUT", "/_pool/apps/u-y", { repos: ["notes"], private: true, publishPerDay: 5 })).status).toBe(200);
+    await asOwner("DELETE", "/_pool/apps/u-y");
     expect((await asOwner("PUT", "/_pool/apps/u-x", { follow, private: true, publishPerDay: 5 })).status).toBe(200);
     const app = await env.APPS.instance("u-x");
     // alice's records, sealed under the app's key for her repo (as its /publish seals them)
-    const s = sealer(repoKeys(MASTER_KEY, app.ctx.storage, (await import("@fangorn-network/sdk")).SupportedNetworks.baseSepolia));
+    const sepolia = (await import("@fangorn-network/sdk")).SupportedNetworks.baseSepolia;
+    const s = sealer(repoKeys(MASTER_KEY, app.ctx.storage, sepolia, () => true));
     await alice.initRepo("me");
     await alice.uploadBatch("me", [{ id: "plans", type: "note", payload: await s.seal(me, "me", "plans", { title: "secret garden plans" }) }]);
     expect(isSealed((await indexer.engine.readRecord(me, "me", "plans")).payload)).toBe(true);
@@ -431,7 +436,22 @@ test("a private app: what it seals is indexed decrypted, served only to its publ
         await asOwner("PUT", "/_pool/apps/u-x", { follow, private: true, publishPerDay: 5 });
         await app.alarm();
         expect((await (await as("fgn_g_alice", "https://pool.workers.dev/apps/u-x/view.json")).json()).records.map((r) => r.payload)).toEqual([{ title: "secret garden plans" }]);
+
+        // removed, and the name taken by someone else following the same repo: alice's left keys are dropped, so bob
+        // indexes her records still sealed and reads nothing of hers
+        await asOwner("DELETE", "/_pool/apps/u-x");
+        expect(await app.ctx.storage.get(`repokey:${me}/me`)).toBeTruthy(); // kept for her, until someone else takes the name
+        expect((await asOwner("PUT", "/_pool/apps/u-x", { follow, private: true }, BOB)).status).toBe(200);
+        expect(await app.ctx.storage.get(`repokey:${me}/me`)).toBeUndefined();
+        await app.alarm();
+        const bobView = await (await as("fgn_g_bob", "https://u-x.pool.test/view.json")).json();
+        expect(bobView.records.map((r) => isSealed(r.payload))).toEqual([true]);
     } finally { globalThis.fetch = real; }
+
+    // keys only for the repos an app follows: nothing to open or seal any other repo's records with
+    const others = sealer(repoKeys(MASTER_KEY, app.ctx.storage, sepolia, (p, r) => r === "elsewhere"));
+    expect(isSealed((await BASE.get.run({ publisher: me, repo: "me", id: "plans" }, { fangorn: indexer, gateway: "https://g", sealer: others })).payload)).toBe(true);
+    await expect(others.seal(me, "me", "x", { a: 1 })).rejects.toThrow(/only the repos it follows/);
 
     // MCP get reads the record live, and opens it with the app's sealer
     const got = await BASE.get.run({ publisher: me, repo: "me", id: "plans" }, { fangorn: indexer, gateway: "https://g", sealer: s });

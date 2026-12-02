@@ -1,7 +1,8 @@
 // One app in the pool (src/pool/index.js): its config checked, its gas key sealed, and the env that src/indexer/index.js runs
 // it with. Plain functions, so they're tested without a Durable Object (src/pool/pool.test.js).
 
-import { SupportedNetworks, newRepoKey } from "@fangorn-network/sdk";
+import { SupportedNetworks, newRepoKey, stitchFilter } from "@fangorn-network/sdk";
+import { patternsOf } from "../core/stitcher.js";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { allRules } from "../core/validate.js";
 import { ORIGIN_HEADER } from "../indexer/env.js";
@@ -25,7 +26,8 @@ const FIELDS = new Set(["name", "network", "follow", "repos", "publishers", "ins
  *  - ASSETS and custom MCP tools: per-deploy things.
  * `x402` (src/indexer/paywall.js) is checked here: every route needs a price, a payTo and a network (its own, x402's, or
  * the app's chain).
- * `private: true` seals what's published through the app (src/core/seal.js) and serves it only to its owner
+ * `private: true` seals what's published through the app (src/core/seal.js), by its owner or by anyone it follows (the
+ * owner pays for their storage and gas, and later sells reads over x402), and serves it only to its owner
  * (src/indexer/index.js): the pool refuses one without an owner (src/pool/app.js). Not with publishView (the view would publish it decrypted), nor x402 yet.
  * `name` defaults to the app's name in the pool.
  */
@@ -82,9 +84,11 @@ export async function openKey(master, sealed) {
 const NO_REGISTRY = "0x0000000000000000000000000000000000000000";
 /**
  * `keyFor` for src/core/seal.js's sealer, over a Durable Object's `storage`; `network` (chain, SettlementRegistry) is
- * the scope a new key gets. One key per repo even with publishes at once.
+ * the scope a new key gets. One key per repo even with publishes at once. Only repos `follows(publisher, repo)` has
+ * keys (the app's follow patterns): for any other there's none to find (open leaves its records sealed) and none to
+ * make, so MCP get can't open a record the app doesn't index.
  */
-export function repoKeys(master, storage, network) {
+export function repoKeys(master, storage, network, follows) {
     const keys = new Map(); // name → Promise<{ kRepo, chainId, registry }>: keys found, or being made
     const read = async (name) => {
         const held = await storage.get(name);
@@ -102,6 +106,10 @@ export function repoKeys(master, storage, network) {
         return { kRepo, ...scope };
     };
     return async (publisher, repo, { create = false } = {}) => {
+        if (!follows(publisher, repo)) {
+            if (create) throw Object.assign(new Error("a private app seals only the repos it follows"), { status: 403 });
+            return null;
+        }
         const name = `repokey:${publisher.toLowerCase()}/${repo}`;
         if (keys.has(name)) return keys.get(name);
         if (!create) {
@@ -116,8 +124,10 @@ export function repoKeys(master, storage, network) {
     };
 }
 
-/** A private app's sealer (src/core/seal.js) on `network` (its deployed network), or undefined for any other app. */
-export const sealerOf = (config, master, storage, network) => (config.private ? sealer(repoKeys(master, storage, network)) : undefined);
+/** A private app's sealer (src/core/seal.js) on `network` (its deployed network), for the repos it follows, or undefined for any other app. */
+export const sealerOf = (config, master, storage, network) => (config.private
+    ? sealer(repoKeys(master, storage, network, stitchFilter(patternsOf(config))))
+    : undefined);
 
 /**
  * The env src/indexer/index.js runs one app with: the pool's AI, the app's CONFIG, DB and INDEXER_KEY, EMBED_CACHE
