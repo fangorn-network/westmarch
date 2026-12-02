@@ -8,6 +8,7 @@ import { d1OfSql } from "./sql.js";
 import { embedCache } from "./embeds.js";
 import { appEnv, configOf, newKey, openKey, sealerOf, RUN_EVERY } from "./tenant.js";
 import { gasStation, publishes } from "./control.js";
+import { networkOf } from "../indexer/env.js";
 
 const GAS_EVERY = 15 * 60_000;
 
@@ -58,7 +59,8 @@ export class App extends DurableObject {
         if (!config) return null;
         const store = embedsOf(this.env);
         // One sealer per object, so its repo keys are read once; a config that turns private (or back) gets a new one.
-        if (Boolean(config.private) !== Boolean(this.sealer)) this.sealer = sealerOf(config, this.env.MASTER_KEY, this.ctx.storage);
+        if (Boolean(config.private) !== Boolean(this.sealer))
+            this.sealer = sealerOf(config, this.env.MASTER_KEY, this.ctx.storage, networkOf({ CONFIG: config, DEPLOYMENT: this.env.DEPLOYMENT }));
         const env = appEnv(this.env, { config, db: this.db, key: await openKey(this.env.MASTER_KEY, sealed), embedCache: store && ((o) => embedCache(store, o)), sealer: this.sealer });
         return { ...env, AI: this.meteredAI() };
     }

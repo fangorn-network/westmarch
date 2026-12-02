@@ -5,7 +5,8 @@ import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { UPDATE_TYPES } from "@fangorn-network/sdk/lib/contracts/data-registry/index.js";
 import { publishAs, publish, grantOf, signerFor, batchSignerFor } from "./publisher.js";
 import { relayEach } from "../core/multicall.js";
-import { sealer, isSealed, aesKeyOf } from "../core/seal.js";
+import { newRepoKey } from "@fangorn-network/sdk";
+import { sealer, isSealed } from "../core/seal.js";
 
 test("the app publishes into the publisher's own repo, on the publisher's signature only", async () => {
     const net = memoryNetwork();
@@ -172,8 +173,8 @@ test("POST /publish: many records in one commit, and commits to many repos (by p
 test("POST /publish in a private app: the check sees the record as sent, the chain and storage only ciphertext", async () => {
     const net = memoryNetwork(), app = await net.client(), alice = privateKeyToAccount(generatePrivateKey());
     const meta = new Map(), restore = fakeFangornNetwork(alice, ["me"]), seen = [];
-    const raw = crypto.getRandomValues(new Uint8Array(32)), made = [];
-    const s = sealer(async (publisher, repo, { create }) => (create && made.push(`${publisher}/${repo}`), aesKeyOf(raw)));
+    const held = { kRepo: newRepoKey(), chainId: 84532, registry: "0x00000000000000000000000000000000000000cc" }, made = [];
+    const s = sealer(async (publisher, repo, { create }) => (create && made.push(`${publisher}/${repo}`), held));
     const check = async (record) => (seen.push(structuredClone(record)), null);
     const on = { fangorn: app, config: { repos: ["me"], publishPerDay: 9 }, meta: { get: async (k) => meta.get(k), set: async (k, v) => meta.set(k, v) }, check, base: "https://f", domain: MEM_DOMAIN, sealer: s };
     const me = alice.address.toLowerCase(), raw8 = (src) => app.getStorage().getFile(src);

@@ -387,10 +387,12 @@ test("a private app: what it seals is indexed decrypted, served only to its publ
     await call(env, "PUT", "/_pool/apps/u-x", { follow, private: true, publishPerDay: 5 });
     const app = await env.APPS.instance("u-x");
     // alice's records, sealed under the app's key for her repo (as its /publish seals them)
-    const s = sealer(repoKeys(MASTER_KEY, app.ctx.storage));
+    const s = sealer(repoKeys(MASTER_KEY, app.ctx.storage, (await import("@fangorn-network/sdk")).SupportedNetworks.baseSepolia));
     await alice.initRepo("me");
     await alice.uploadBatch("me", [{ id: "plans", type: "note", payload: await s.seal(me, "me", "plans", { title: "secret garden plans" }) }]);
     expect(isSealed((await indexer.engine.readRecord(me, "me", "plans")).payload)).toBe(true);
+    const stored = await app.ctx.storage.get(`repokey:${me}/me`); // the key sealed, and its scope pinned with it
+    expect(stored).toMatchObject({ chainId: 84532, registry: expect.stringMatching(/^0x[0-9a-f]{40}$/), sealed: expect.any(String) });
     app.runOpts = { fangorn: indexer };
     await app.alarm();
     expect(await status(env, "u-x")).toMatchObject({ records: 1, embedded: 1, embedCache: null, lastError: null }); // not in the shared cache

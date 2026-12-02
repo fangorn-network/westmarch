@@ -1,12 +1,12 @@
 // One app in the pool (src/pool/index.js): its config checked, its gas key sealed, and the env that src/indexer/index.js runs
 // it with. Plain functions, so they're tested without a Durable Object (src/pool/pool.test.js).
 
-import { SupportedNetworks } from "@fangorn-network/sdk";
+import { SupportedNetworks, newRepoKey } from "@fangorn-network/sdk";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { allRules } from "../core/validate.js";
 import { ORIGIN_HEADER } from "../indexer/env.js";
 import { routesOf } from "../indexer/paywall.js";
-import { aesKeyOf, sealer } from "../core/seal.js";
+import { sealer } from "../core/seal.js";
 import { readersOf } from "../indexer/env.js";
 
 /** How often each app runs its update (src/pool/index.js): the per-app Worker's cron interval. */
@@ -77,33 +77,39 @@ export async function openKey(master, sealed) {
     return new TextDecoder().decode(await crypto.subtle.decrypt({ name: "AES-GCM", iv }, await aesKey(master), ct));
 }
 
-// A private app's repo keys: one random 32-byte key per publisher/repo, kept in the app's storage under
-// `repokey:<publisher>/<repo>`, sealed under MASTER_KEY like the gas key. Made on the first publish into the repo.
+// A private app's repo keys: one random 32-byte key per publisher/repo (the SDK's newRepoKey), kept in the app's storage
+// under `repokey:<publisher>/<repo>` as { sealed, chainId, registry }: the key sealed under MASTER_KEY like the gas key,
+// and the scope its statement names (src/core/seal.js), fixed when it's made. Made on the first publish into the repo.
 // ponytail: MASTER_KEY can't rotate without re-sealing these (and the gas keys); version them when it must.
-/** `keyFor` for src/core/seal.js's sealer, over a Durable Object's `storage`. One key per repo even with publishes at once. */
-export function repoKeys(master, storage) {
-    const keys = new Map(); // name → Promise<CryptoKey>: keys found, or being made
+const NO_REGISTRY = "0x0000000000000000000000000000000000000000";
+/**
+ * `keyFor` for src/core/seal.js's sealer, over a Durable Object's `storage`; `network` (chain, SettlementRegistry) is
+ * the scope a new key gets. One key per repo even with publishes at once.
+ */
+export function repoKeys(master, storage, network) {
+    const keys = new Map(); // name → Promise<{ kRepo, chainId, registry }>: keys found, or being made
     const read = async (name) => {
-        const sealed = await storage.get(name);
-        if (!sealed) return null;
-        const [iv, ct] = sealed.split(".").map(unb64);
-        return aesKeyOf(new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv }, await aesKey(master), ct)));
+        const held = await storage.get(name);
+        if (!held) return null;
+        const [iv, ct] = held.sealed.split(".").map(unb64);
+        return { kRepo: new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv }, await aesKey(master), ct)), chainId: held.chainId, registry: held.registry };
     };
     const make = async (name) => {
         const had = await read(name);
         if (had) return had;
-        const raw = crypto.getRandomValues(new Uint8Array(32)), iv = crypto.getRandomValues(new Uint8Array(12));
-        const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await aesKey(master), raw));
-        await storage.put(name, `${b64(iv)}.${b64(ct)}`);
-        return aesKeyOf(raw);
+        const kRepo = newRepoKey(), iv = crypto.getRandomValues(new Uint8Array(12));
+        const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await aesKey(master), kRepo));
+        const scope = { chainId: network.chain.id, registry: (network.settlementRegistryContractAddress ?? NO_REGISTRY).toLowerCase() };
+        await storage.put(name, { sealed: `${b64(iv)}.${b64(ct)}`, ...scope });
+        return { kRepo, ...scope };
     };
     return async (publisher, repo, { create = false } = {}) => {
         const name = `repokey:${publisher.toLowerCase()}/${repo}`;
         if (keys.has(name)) return keys.get(name);
         if (!create) {
-            const key = await read(name);
-            if (key && !keys.has(name)) keys.set(name, Promise.resolve(key));
-            return key;
+            const held = await read(name);
+            if (held && !keys.has(name)) keys.set(name, Promise.resolve(held));
+            return held;
         }
         const p = make(name); // set before any await: a second publish at once waits on this one
         keys.set(name, p);
@@ -112,8 +118,8 @@ export function repoKeys(master, storage) {
     };
 }
 
-/** A private app's sealer (src/core/seal.js), or undefined for any other app. */
-export const sealerOf = (config, master, storage) => (config.private ? sealer(repoKeys(master, storage)) : undefined);
+/** A private app's sealer (src/core/seal.js) on `network` (its deployed network), or undefined for any other app. */
+export const sealerOf = (config, master, storage, network) => (config.private ? sealer(repoKeys(master, storage, network)) : undefined);
 
 /**
  * The env src/indexer/index.js runs one app with: the pool's AI, the app's CONFIG, DB and INDEXER_KEY, EMBED_CACHE

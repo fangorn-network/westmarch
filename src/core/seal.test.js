@@ -1,13 +1,14 @@
 import { test, expect } from "vitest";
-import { sealer, isSealed, aesKeyOf, SEALED } from "./seal.js";
+import { decryptField, deriveRecordKey, recordKey, repoId, statement, newRepoKey } from "@fangorn-network/sdk";
+import { sealer, isSealed, SEALED } from "./seal.js";
 
-const ALICE = "0x00000000000000000000000000000000000000A1";
+const ALICE = "0x00000000000000000000000000000000000000A1", REGISTRY = "0x00000000000000000000000000000000000000cc";
 /** keyFor over a Map, as the pool's repoKeys is over storage: made on create, null when missing. */
 const keys = () => {
     const held = new Map();
     return async (publisher, repo, { create }) => {
         const k = `${publisher.toLowerCase()}/${repo}`;
-        if (!held.has(k) && create) held.set(k, await aesKeyOf(crypto.getRandomValues(new Uint8Array(32))));
+        if (!held.has(k) && create) held.set(k, { kRepo: newRepoKey(), chainId: 84532, registry: REGISTRY });
         return held.get(k) ?? null;
     };
 };
@@ -16,7 +17,7 @@ test("a sealed payload is ciphertext only, and opens to what was sealed", async 
     const s = sealer(keys()), payload = { title: "my notes", tags: ["a"] };
     const sealed = await s.seal(ALICE, "me", "n1", payload);
     expect(isSealed(sealed)).toBe(true);
-    expect(Object.keys(sealed)).toEqual([SEALED]);
+    expect(Object.keys(sealed)).toEqual([SEALED, "gadget"]);
     expect(JSON.stringify(sealed)).not.toMatch(/my notes/);
     expect(await s.open(ALICE, "me", "n1", sealed)).toEqual(payload);
     expect(await s.open(ALICE.toLowerCase(), "me", "n1", sealed)).toEqual(payload); // the address's case doesn't matter
@@ -31,7 +32,16 @@ test("a sealed payload opens only where it was sealed, and only with its repo's 
     expect(await sealer(keys()).open(ALICE, "me", "n1", sealed)).toBe(sealed); // another app: no key, left as it is
     const plain = { title: "public" };
     expect(await s.open(ALICE, "me", "n1", plain)).toBe(plain); // not sealed: as is
-    expect(isSealed({ [SEALED]: "x", other: 1 })).toBe(false);
+    expect(isSealed({ [SEALED]: "x" })).toBe(false); // no gadget
+});
+
+test("it's the SDK's paid-field scheme: the record key from the repo key opens the payload, as a key server would", async () => {
+    const k = keys(), s = sealer(k), sealed = await s.seal(ALICE, "me", "n1", { x: 1 });
+    const { kRepo } = await k(ALICE, "me", { create: false });
+    const stmt = statement({ chainId: 84532, registry: REGISTRY, publisher: ALICE.toLowerCase(), repo: repoId("me"), generation: 0n });
+    const kRecord = deriveRecordKey(kRepo, stmt, recordKey("n1")); // one record's key, without the repo's
+    const plain = decryptField(kRecord, Uint8Array.from(atob(sealed[SEALED]), (c) => c.charCodeAt(0)), stmt, recordKey("n1"), "payload");
+    expect(JSON.parse(new TextDecoder().decode(plain))).toEqual({ x: 1 });
 });
 
 test("a sealed file opens to its bytes, and not in another record", async () => {
