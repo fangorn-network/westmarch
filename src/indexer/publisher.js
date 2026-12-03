@@ -27,8 +27,8 @@ const call = async (base, token, path, body) => {
     return out;
 };
 
-/** Whose grant a token is: { address, app, repos }. */
-export const grantOf = (token, base = FANGORN) => call(base, token, "/api/grant");
+/** Whose grant a token is: { address, app, repos, kind?, scopes?, aud? }. With `aud`, only if the token is for that audience. */
+export const grantOf = (token, base = FANGORN, { aud } = {}) => call(base, token, aud ? `/api/grant?${new URLSearchParams({ aud })}` : "/api/grant");
 
 const wire = (message) => ({ ...message, epoch: String(message.epoch) });
 /** sign(typedData) for publishAs, by fangorn.network on the grant's wallet: only the message travels. */

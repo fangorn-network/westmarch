@@ -8,7 +8,17 @@ import { prepare } from "../indexer/publisher.js";
 import { relayAll } from "./multicall.js";
 
 const dir = fileURLToPath(new URL("../../.sandbox", import.meta.url));
-const up = existsSync(`${dir}/sandbox.json`);
+/** The sandbox is up when its file is there AND its chain answers: a file left from an earlier run isn't enough. */
+async function sandboxUp() {
+    if (!existsSync(`${dir}/sandbox.json`)) return false;
+    const { rpcUrl } = JSON.parse(readFileSync(`${dir}/sandbox.json`, "utf8")).deployment ?? {};
+    if (!rpcUrl) return false;
+    try {
+        const res = await fetch(rpcUrl, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_chainId", params: [] }), signal: AbortSignal.timeout(1000) });
+        return res.ok;
+    } catch { return false; }
+}
+const up = await sandboxUp();
 
 test.skipIf(!up)("relayAll: N repos' signed updates land in one Multicall3 transaction", async () => {
     const { keys } = JSON.parse(readFileSync(`${dir}/sandbox.json`, "utf8"));

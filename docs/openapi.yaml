@@ -102,6 +102,38 @@ paths:
                 type: array
                 items: { $ref: "#/components/schemas/Hit" }
 
+  /records/{publisher}/{repo}/{id}:
+    get:
+      tags: [index]
+      operationId: getRecord
+      summary: One record's current version, live
+      description: Only repos the app follows. A private app's sealed payload comes back opened, not cacheable. An id may contain `/`.
+      parameters:
+        - { name: publisher, in: path, required: true, schema: { type: string, pattern: "^0x[0-9a-fA-F]{40}$" } }
+        - { name: repo, in: path, required: true, schema: { type: string } }
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: The record, with publisher, repo and head, content: { application/json: { schema: { type: object } } } }
+        "400": { description: Not /records/<0x address>/<repo>/<id> }
+        "404": { description: No such record, a repo the app doesn't follow, or a version its checks haven't passed }
+  /file/{publisher}/{repo}/{id}:
+    get:
+      tags: [index]
+      operationId: getFile
+      summary: A record's file
+      description: >-
+        A public app redirects to the IPFS gateway. A private app sends the decrypted bytes, always as an attachment with
+        nosniff and a sandboxing CSP; with inline=1, raster images are sent inline.
+      parameters:
+        - { name: publisher, in: path, required: true, schema: { type: string, pattern: "^0x[0-9a-fA-F]{40}$" } }
+        - { name: repo, in: path, required: true, schema: { type: string } }
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: inline, in: query, required: false, schema: { type: string, enum: ["1"] } }
+      responses:
+        "200": { description: The file's bytes (a private app's), content: { application/octet-stream: { schema: { type: string, format: binary } } } }
+        "302": { description: A public app's file, at the gateway }
+        "404": { description: As /records, or the record has no file }
+        "502": { description: The file didn't open with the app's key, or storage didn't answer }
   /publish:
     options:
       tags: [publishing]

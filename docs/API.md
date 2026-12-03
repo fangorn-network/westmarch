@@ -13,12 +13,16 @@ The same spec as OpenAPI 3.1, for Swagger UI, Redoc or a client generator: [open
 | `GET` | [`/api.json`](#get-apijson) | What this deployment is and how to use it | none |
 | `GET` | [`/view.json`](#get-viewjson) | The whole index | none |
 | `GET` | [`/search`](#get-search) | Records by relevance | none |
+| `GET` | [`/records/{publisher}/{repo}/{id}`](#get-recordspublisherrepoid) | One record's current version, live | none |
+| `GET` | [`/file/{publisher}/{repo}/{id}`](#get-filepublisherrepoid) | A record's file | none |
 | `POST` | [`/publish`](#post-publish) | Publish records into the bearer's own repos: one record, one commit, or one commit per repo in one transaction | grant |
 | `POST` | [`/mcp`](#post-mcp) | MCP server: `search`, `repos`, `get`, `publish` | grant, for `publish` |
 
 Any route, and any MCP tool, can also be priced: see [Payment](#payment).
 
 ### Authentication
+
+**private** (`Config.private`): every route but `/api.json` and `/publish` takes the owner's own Fangorn token (`fgn_g_…`, with the `me` scope) as `Authorization: Bearer <token>`, and nothing else: no token is `401`, another person's is `403`. An app's grant is refused, even the owner's.
 
 **grant** (`http`, scheme `bearer`): a fangorn.network grant token, as `Authorization: Bearer <token>`. A person gets one at the deployment's `connect` URL ([`Manifest`](#manifest)). It lets the app publish to the listed repos of *their* account, on their signature: fangorn.network signs each update with their wallet, and the Worker never holds their keys.
 
@@ -116,6 +120,37 @@ Hybrid search combines the semantic and FTS5 rankings by reciprocal rank. Each h
 | Status | Body | Description |
 |---|---|---|
 | `200` | [`Hit`](#hit)`[]` | Best first |
+
+---
+
+### `GET /records/{publisher}/{repo}/{id}`
+
+One record's current version, read live from Fangorn (as the MCP tool [`get`](#tool-get), without inlining its file). Only repos the app follows. A record ID may contain `/`. With checks configured, a version that hasn't passed them isn't served. A private app's sealed payload comes back opened, with `cache-control: private, no-store`.
+
+**Responses**
+
+| Status | Body | Description |
+|---|---|---|
+| `200` | [`Record`](#record), with `publisher`, `repo` and `head` | |
+| `400` | `{ error }` | Not `/records/<0x address>/<repo>/<id>` |
+| `404` | `{ error }` | No such record, a repo the app doesn't follow, or a version its checks haven't passed |
+
+---
+
+### `GET /file/{publisher}/{repo}/{id}`
+
+The file a record's `payload.src` names. A public app redirects (`302`) to the IPFS gateway. A private app sends the decrypted bytes: `content-type` is the payload's `mime` (JSON when there's none, `application/octet-stream` when it's malformed). `content-disposition` names the payload's `title` or `name`, else the ID.
+
+Files are content their publisher chose, so they never render as a page: every response is an `attachment`, with `x-content-type-options: nosniff` and `content-security-policy: default-src 'none'; sandbox`. With `?inline=1`, raster images (PNG, JPEG, GIF, WebP, AVIF) are sent `inline`. SVG isn't a raster image.
+
+**Responses**
+
+| Status | Body | Description |
+|---|---|---|
+| `200` | the file's bytes | A private app's file |
+| `302` | | A public app's file, at the gateway |
+| `404` | `{ error }` | As `/records`, or the record has no file |
+| `502` | `{ error }` | The file didn't open with the app's key, or storage didn't answer |
 
 ---
 

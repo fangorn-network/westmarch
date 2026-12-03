@@ -30,10 +30,16 @@ export const isSealed = (payload) => typeof payload?.[SEALED] === "string" && pa
  * redeployed later doesn't change what opens what.
  *   seal(publisher, repo, id, payload) → sealed payload        open(…, payload) → the payload (as is when not sealed)
  *   sealFile(publisher, repo, id, bytes) → bytes                openFile(…, bytes) → bytes
- * `open` leaves a payload it has no key for sealed: a record some other app sealed is indexed as it is, and doesn't
- * stop the index.
+ * `open` leaves a payload sealed when it can't open it, so one record doesn't stop the index. Two cases differ:
+ *  - no key for the repo (a record some other app sealed): expected, nothing reported;
+ *  - a key, but the payload doesn't authenticate or isn't JSON: it was tampered with, copied from another record, or
+ *    sealed by a bug. `onFailure({ publisher, repo, id, field, reason })` is told (docs/SECURITY_AUDIT.md H4).
+ * `openFile` throws in both cases (there's no "as is" for a file), and reports the second the same way.
  */
-export function sealer(keyFor) {
+export function sealer(keyFor, { onFailure = () => {} } = {}) {
+    const failed = async (publisher, repo, id, field, e) => {
+        try { await onFailure({ publisher: publisher.toLowerCase(), repo, id, field, reason: e?.message ?? String(e) }); } catch { /* reporting never breaks a read */ }
+    };
     const recordOf = async (publisher, repo, id, create) => {
         const held = await keyFor(publisher, repo, { create });
         if (!held) return null;
@@ -51,7 +57,7 @@ export function sealer(keyFor) {
             const r = await recordOf(publisher, repo, id, false);
             if (!r) return payload;
             try { return JSON.parse(dec.decode(decryptField(r.kRecord, unb64(payload[SEALED]), r.stmt, r.key, "payload"))); }
-            catch { return payload; } // not ours, or moved from another record
+            catch (e) { await failed(publisher, repo, id, "payload", e); return payload; }
         },
         async sealFile(publisher, repo, id, bytes) {
             const { kRecord, stmt, key } = await recordOf(publisher, repo, id, true);
@@ -60,7 +66,8 @@ export function sealer(keyFor) {
         async openFile(publisher, repo, id, bytes) {
             const r = await recordOf(publisher, repo, id, false);
             if (!r) throw new Error(`no key for ${publisher}/${repo}`);
-            return decryptField(r.kRecord, bytes, r.stmt, r.key, "file");
+            try { return decryptField(r.kRecord, bytes, r.stmt, r.key, "file"); }
+            catch (e) { await failed(publisher, repo, id, "file", e); throw new Error(`${publisher}/${repo}/${id}: the file doesn't open with this app's key`); }
         },
     };
 }

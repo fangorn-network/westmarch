@@ -5,7 +5,8 @@
 // An app adds its own tools, or replaces a base one by name: { name, description, inputSchema, run(args, ctx) }.
 
 import { describe } from "../core/validate.js";
-import { b64, isSealed } from "../core/seal.js";
+import { b64 } from "../core/seal.js";
+import { liveRecord } from "./reads.js";
 import { LINKED } from "./linked.js";
 
 const text = (v) => ({ content: [{ type: "text", text: JSON.stringify(v, (_, x) => (typeof x === "bigint" ? x.toString() : x)) }] });
@@ -51,16 +52,7 @@ export const BASE = {
             id: { type: "string" },
         } },
         async run(a, { fangorn, gateway, index, sealer }) {
-            const [found, head] = await Promise.all([fangorn.engine.readRecord(a.publisher, a.repo, a.id), fangorn.engine.resolveHeadCommit(a.publisher, a.repo).catch(() => null)]);
-            if (!found) throw new Error(`no record ${a.publisher}/${a.repo}/${a.id}`);
-            // A private app's record (src/core/seal.js): opened here; its file, if any, is sealed too, so it's inlined below.
-            const sealed = Boolean(sealer) && isSealed(found.payload);
-            if (sealed) found.payload = await sealer.open(a.publisher, a.repo, a.id, found.payload);
-            // ponytail: two reads of the head, so a commit landing between them can make `head` one newer than the record's
-            const record = { publisher: String(a.publisher).toLowerCase(), repo: a.repo, ...found, ...(head && { head: head.toString() }) };
-            // An app that checks what it serves serves this version only once it passed (or the index hasn't caught up to it).
-            if (index?.allows && !(await index.allows(a.publisher, a.repo, a.id, record.cid)))
-                throw new Error(`${a.publisher}/${a.repo}/${a.id} isn't served here: this app hasn't checked that version yet, or refused it (see /view.json's refused)`);
+            const { record, sealed } = await liveRecord({ fangorn, index, sealer }, a.publisher, a.repo, a.id);
             const { src, mime } = record.payload ?? {};
             if (typeof src !== "string") return record;
             if (sealed) {
