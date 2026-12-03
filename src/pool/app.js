@@ -172,12 +172,14 @@ export class App extends DurableObject {
 
     // Removes all alarms and storage values, except a private app's repo keys and whose they were: without them what it
     // sealed never opens again, so the same owner making it again (a personal app is, at sign-in) reads it as before.
-    // Someone else taking the name gets none of them (configure).
+    // Someone else taking the name gets none of them (configure). The sealer goes too: it holds repo keys it has read, in
+    // memory, so a new owner with the same config would otherwise open the old owner's records with it.
     async remove() {
         const keys = await this.ctx.storage.list({ prefix: "repokey:" }), owner = await this.ctx.storage.get("owner");
         await this.ctx.storage.deleteAlarm();
         await this.ctx.storage.deleteAll();
         if (keys.size) await this.ctx.storage.put({ ...Object.fromEntries(keys), ...(owner && { keysOwner: owner }) });
+        this.sealer = this.sealerFor = undefined;
         this.usage = blankUsage();
     }
 

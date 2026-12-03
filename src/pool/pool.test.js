@@ -504,6 +504,52 @@ test("a private app: what it seals is indexed decrypted, served only to its publ
     expect(isSealed((await BASE.get.run({ publisher: me, repo: "me", id: "plans" }, { fangorn: indexer, gateway: "https://g" })).payload)).toBe(true);
 });
 
+test("a private app's name taken by someone else with the SAME config, while the object is still in memory: they read none of the old owner's records", async () => {
+    const net = memoryNetwork();
+    const [alice, indexer] = await Promise.all([net.client(), net.client()]);
+    const me = alice.getAddress().toLowerCase(), BOB = "0x00000000000000000000000000000000000000b0";
+    const config = { follow: [`${me}/me`], private: true, publishPerDay: 5 }; // bob sends exactly this too
+    const env = poolEnv();
+    const asOwner = (method, path, body, who) => pool.fetch(new Request(`https://pool.workers.dev${path}`, {
+        method, headers: { authorization: `Bearer ${ADMIN_TOKEN}`, "x-westmarch-owner": who, "content-type": "application/json" }, ...(body && { body: JSON.stringify(body) }),
+    }), env);
+
+    // alice's private app, with one sealed record of hers, indexed (so the app's sealer has her repo key in memory)
+    expect((await asOwner("PUT", "/_pool/apps/u-z", config, me)).status).toBe(200);
+    const app = await env.APPS.instance("u-z");
+    const sepolia = (await import("@fangorn-network/sdk")).SupportedNetworks.baseSepolia;
+    const s = sealer(repoKeys(MASTER_KEY, "u-z", app.ctx.storage, sepolia, () => true));
+    await alice.initRepo("me");
+    await alice.uploadBatch("me", [{ id: "plans", type: "note", payload: await s.seal(me, "me", "plans", { title: "secret garden plans" }) }]);
+    app.runOpts = { fangorn: indexer };
+    await app.alarm();
+
+    const real = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+        const grant = { "Bearer fgn_g_alice": { address: me, kind: "global" }, "Bearer fgn_g_bob": { address: BOB, kind: "global" } }[init?.headers?.authorization];
+        return new Response(JSON.stringify(grant ?? { error: "no such grant" }), { status: grant ? 200 : 401, headers: { "content-type": "application/json" } });
+    };
+    const as = (token, path) => pool.fetch(new Request(`https://u-z.pool.test${path}`, { headers: { authorization: `Bearer ${token}` } }), env);
+    try {
+        expect((await (await as("fgn_g_alice", "/view.json")).json()).records.map((r) => r.payload)).toEqual([{ title: "secret garden plans" }]);
+
+        // alice removes it; bob takes the name, following her repo, with a config identical to hers
+        await asOwner("DELETE", "/_pool/apps/u-z", undefined, me);
+        expect((await asOwner("PUT", "/_pool/apps/u-z", config, BOB)).status).toBe(200);
+        expect(await app.ctx.storage.get(`repokey:${me}/me`)).toBeUndefined(); // storage: her key is gone
+        await app.alarm();
+
+        // what bob is served must still be sealed: the index he reads over HTTP...
+        const bobView = await (await as("fgn_g_bob", "/view.json")).json();
+        expect.soft(bobView.records.map((r) => r.payload), "the index").not.toContainEqual({ title: "secret garden plans" });
+        expect.soft(bobView.records.map((r) => isSealed(r.payload)), "the index").toEqual([true]);
+    } finally { globalThis.fetch = real; }
+    // ...and a live read (MCP get, and /records, use the env's SEALER), against the in-memory network
+    const live = await BASE.get.run({ publisher: me, repo: "me", id: "plans" }, { fangorn: indexer, gateway: "https://g", sealer: (await app.appEnv()).SEALER });
+    expect.soft(live.payload, "a live read").not.toEqual({ title: "secret garden plans" });
+    expect.soft(isSealed(live.payload), "a live read").toBe(true);
+});
+
 test("an environment's own fangorn.network: apps call it for grants, link to it for connect; health reports it", async () => {
     const env = Object.assign(poolEnv(), { FANGORN_URL: "https://staging.fangorn.network/", BUILD_COMMIT: "abc123", ENVIRONMENT: "staging" }); // the namespaces hold this object
     await call(env, "PUT", "/_pool/apps/shop", { repos: ["shop"], publishPerDay: 5 });
