@@ -1,0 +1,50 @@
+# The Fangorn registry (registry-sepolia.fangorn.network: ops' apps/registry.json, the repos index behind fangorn.network's
+# find, repo, read, tools and call) runs this repo's main, but ops only redeploys it when its apps/ change. So a merge
+# to main here that touches the code starts ops' "Deploy apps" workflow for the registry, and waits for it: this run
+# fails when that deploy does.
+#
+# The registry is shared by staging and production (ops infra/README.md): a merge here changes both.
+#
+# Needs the OPS_DISPATCH_TOKEN secret: a fine-grained token on fangorn-network/ops with Actions read and write
+# (the same kind websites uses).
+
+name: Deploy the registry
+
+on:
+  push:
+    branches: [main]
+    paths: [src/**, package.json, package-lock.json, deploy/**, .github/workflows/deploy-registry.yaml]
+  workflow_dispatch:
+
+concurrency: deploy-registry
+
+permissions:
+  contents: read
+
+jobs:
+  registry:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.OPS_DISPATCH_TOKEN }}
+      OPS: fangorn-network/ops
+      APP: registry-sepolia
+      SOURCE: westmarch@${{ github.sha }}
+    steps:
+      - name: Start the registry deploy in ops
+        run: |
+          set -euo pipefail
+          [ -n "$GH_TOKEN" ] || { echo "::error::OPS_DISPATCH_TOKEN isn't set (see the comment at the top of this workflow)"; exit 1; }
+          gh workflow run deploy.yaml -R "$OPS" --ref main -f app="$APP" -f source="$SOURCE"
+      - name: Wait for it
+        run: |
+          set -euo pipefail
+          # ops names each manual run "deploy <app> from <source>", which is how this finds its own.
+          for _ in $(seq 30); do
+            id=$(gh run list -R "$OPS" --workflow deploy.yaml --event workflow_dispatch --limit 20 --json databaseId,displayTitle \
+              --jq "map(select(.displayTitle == \"deploy $APP from $SOURCE\")) | .[0].databaseId // empty")
+            [ -n "$id" ] && break; sleep 5
+          done
+          [ -n "${id:-}" ] || { echo "::error::the ops run didn't appear"; exit 1; }
+          url="https://github.com/$OPS/actions/runs/$id"
+          echo "registry deploy: $url"; echo "### [registry deploy in ops]($url)" >> "$GITHUB_STEP_SUMMARY"
+          gh run watch "$id" -R "$OPS" --exit-status --interval 20
