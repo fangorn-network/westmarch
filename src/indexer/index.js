@@ -43,6 +43,7 @@ import { serveRead } from "./reads.js";
 import { stitchFilter } from "@fangorn-network/sdk";
 import { publish, FANGORN } from "./publisher.js";
 import { privateGate } from "./private.js";
+import { FORWARDED } from "./linked.js";
 import { checkerOf, fileOf, gatesOf, listOf } from "../core/validate.js";
 import { networkOf, fangornOf, fangornUrl, ORIGIN_HEADER } from "./env.js";
 import { paywallFor, NO_CHARGE, PAYMENT_HEADERS, FACILITATOR } from "./paywall.js";
@@ -204,6 +205,7 @@ export function indexer({ name, instructions, tools = [] } = {}) {
                 const answer = await mcpCall({
                     index, fangorn, gateway, env, origin, sealer: env.SEALER,
                     auth: req.headers.get("authorization")?.match(/^Bearer\s+(\S+)/i)?.[1],
+                    forwarded: req.headers.has(FORWARDED),
                     query: async (q) => (await encode(env, QUERY)([q]))[0],
                     name: appName,
                     instructions: typeof told === "function" ? told(gateway) : told?.replaceAll("{gateway}", gateway),

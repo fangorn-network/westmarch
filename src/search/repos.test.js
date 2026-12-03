@@ -65,7 +65,7 @@ test("repos: every repo of every publisher, cards kept only when they speak for 
         const call = async (name, args) => JSON.parse((await mcpCall({ index, fangorn: indexer, repos: true, query: async (q) => (await embed([q]))[0] },
             { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } })).result.content[0].text);
         const list = await mcpCall({ repos: true }, { jsonrpc: "2.0", id: 1, method: "tools/list" });
-        expect(list.result.tools.map((x) => x.name)).toEqual(["find", "repo", "read"]);
+        expect(list.result.tools.map((x) => x.name)).toEqual(["find", "repo", "read", "tools", "call"]);
         expect((await call("find", { query: "notes" }))[0].repo).toBe("field-notes");
         expect((await call("repo", { publisher: alice.getAddress(), repo: "shop" })).card.description).toBe("Lamps now too");
         expect((await call("read", { publisher: alice.getAddress(), repo: "shop", id: "lamp" })).payload.name).toBe("lamp");
