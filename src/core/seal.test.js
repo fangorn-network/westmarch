@@ -52,3 +52,25 @@ test("a sealed file opens to its bytes, and not in another record", async () => 
     await expect(s.openFile(ALICE, "me", "g", sealed)).rejects.toThrow();
     await expect(sealer(keys()).openFile(ALICE, "me", "f", sealed)).rejects.toThrow(/no key/);
 });
+
+test("a payload that doesn't open with the repo's key is reported; one with no key isn't", async () => {
+    const seen = [], k = keys(), s = sealer(k, { onFailure: (f) => seen.push(f) });
+    const sealed = await s.seal(ALICE, "me", "n1", { x: 1 });
+    expect(await s.open(ALICE, "me", "n2", sealed)).toBe(sealed); // copied into another record
+    expect(seen).toEqual([{ publisher: ALICE.toLowerCase(), repo: "me", id: "n2", field: "payload", reason: expect.any(String) }]);
+    const flipped = Uint8Array.from(atob(sealed[SEALED]), (c) => c.charCodeAt(0));
+    flipped[flipped.length - 1] ^= 1; // the tag
+    const tampered = { ...sealed, [SEALED]: btoa(String.fromCharCode(...flipped)) };
+    expect(await s.open(ALICE, "me", "n1", tampered)).toBe(tampered);
+    expect(seen).toHaveLength(2);
+    await s.open(ALICE, "nokey", "n1", sealed); // no key for that repo: another app's record, not a failure
+    expect(seen).toHaveLength(2);
+});
+
+test("a file that doesn't open is reported and refused; a reporter that throws doesn't break the read", async () => {
+    const seen = [], s = sealer(keys(), { onFailure: (f) => { seen.push(f); throw new Error("reporter down"); } });
+    const sealed = await s.sealFile(ALICE, "me", "f", new TextEncoder().encode("bytes"));
+    await expect(s.openFile(ALICE, "me", "g", sealed)).rejects.toThrow(/doesn't open/);
+    expect(seen.map((f) => [f.id, f.field])).toEqual([["g", "file"]]);
+    expect(await s.open(ALICE, "me", "x", await s.seal(ALICE, "me", "y", { a: 1 }))).toMatchObject({ gadget: "field-v1" }); // reported (and the reporter threw), still returned
+});

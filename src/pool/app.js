@@ -51,21 +51,33 @@ export class App extends DurableObject {
         };
     }
 
+    /**
+     * A sealed record or file that had a key here and still didn't open (src/core/seal.js): tampered, moved, or a bug.
+     * Logged, counted, and the latest kept, for status (docs/SECURITY_AUDIT.md H4).
+     */
+    async openFailed(f) {
+        console.error("westmarch: sealed record didn't open", JSON.stringify(f));
+        const n = (await this.ctx.storage.get("openFailures")) ?? 0;
+        await this.ctx.storage.put({ openFailures: n + 1, lastOpenFailure: { ...f, at: new Date().toISOString() } });
+    }
+
     async saveUsage() { await this.ctx.storage.put("usage", this.usage); }
 
     /** The env index.js runs this app with, or null when it isn't configured. */
     async appEnv() {
-        const [config, sealed, owner] = await Promise.all([this.ctx.storage.get("config"), this.ctx.storage.get("key"), this.ctx.storage.get("owner")]);
+        const [config, sealed, owner, name] = await Promise.all(["config", "key", "owner", "name"].map((k) => this.ctx.storage.get(k)));
         if (!config) return null;
         const store = embedsOf(this.env);
         // One sealer per object, so its repo keys are read once; a new config (private or not, what it follows) gets a
         // new one.
         const sealerFor = JSON.stringify(config);
         if (this.sealerFor !== sealerFor) {
-            this.sealer = sealerOf(config, this.env.MASTER_KEY, this.ctx.storage, networkOf({ CONFIG: config, DEPLOYMENT: this.env.DEPLOYMENT }));
+            this.sealer = sealerOf(config, this.env.MASTER_KEY, name, this.ctx.storage, networkOf({ CONFIG: config, DEPLOYMENT: this.env.DEPLOYMENT }), { onFailure: (f) => this.openFailed(f) });
             this.sealerFor = sealerFor;
         }
-        const env = appEnv(this.env, { config, db: this.db, key: await openKey(this.env.MASTER_KEY, sealed), embedCache: store && ((o) => embedCache(store, o)), sealer: this.sealer, owner });
+        const { key, rewrapped } = await openKey(this.env.MASTER_KEY, name, sealed);
+        if (rewrapped) await this.ctx.storage.put("key", rewrapped); // a legacy wrap, now v1
+        const env = appEnv(this.env, { name, config, db: this.db, key, embedCache: store && ((o) => embedCache(store, o)), sealer: this.sealer, owner });
         return { ...env, AI: this.meteredAI() };
     }
 
@@ -91,7 +103,7 @@ export class App extends DurableObject {
         this.ctx.storage.sql.exec(SCHEMA); // again after a remove: deleteAll drops the tables
         if (!(await this.ctx.storage.get("usage"))) { this.usage = blankUsage(); await this.saveUsage(); }
         if (!(await this.ctx.storage.get("key"))) {
-            const { address, sealed } = await newKey(this.env.MASTER_KEY);
+            const { address, sealed } = await newKey(this.env.MASTER_KEY, name);
             await this.ctx.storage.put({ key: sealed, address });
         }
         await this.ctx.storage.put({ name, config });
@@ -140,7 +152,7 @@ export class App extends DurableObject {
      * @returns { name, paused, stitch, records, embedCache, lastRun, gas }
      */
     async status() {
-        const s = await this.ctx.storage.get(["name", "config", "address", "hostname", "paused", "lastRun", "lastError", "gas"]);
+        const s = await this.ctx.storage.get(["name", "config", "address", "hostname", "paused", "lastRun", "lastError", "gas", "openFailures", "lastOpenFailure"]);
         if (!s.get("config")) return null;
         const one = (q) => this.ctx.storage.sql.exec(q).toArray()[0];
         const meta = (k) => JSON.parse(one(`SELECT v FROM meta WHERE k = '${k}'`)?.v ?? "null");
@@ -153,6 +165,7 @@ export class App extends DurableObject {
             embedCache: meta("embedCache"),
             usage: { ...this.usage, dbBytes: this.ctx.storage.sql.databaseSize ?? null },
             lastRun: s.get("lastRun") ?? null, lastError: s.get("lastError") ?? null,
+            ...(s.get("config")?.private && { openFailures: s.get("openFailures") ?? 0, lastOpenFailure: s.get("lastOpenFailure") ?? null }),
             gas: s.get("gas") ? { ...s.get("gas"), at: new Date(s.get("gas").at).toISOString() } : null,
         };
     }

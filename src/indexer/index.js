@@ -12,6 +12,8 @@
 //                        With CONFIG.publishView, each new root's view also goes to Fangorn (storage, and a `view`
 //                        record in that repo), so a static page hosted anywhere finds it on chain.
 //   GET /search?q=&k=&type=  records by meaning: the query embedded here, by the same model as the rows
+//   GET /records/<publisher>/<repo>/<id>  one record, live; GET /file/<publisher>/<repo>/<id>  its file (src/indexer/reads.js):
+//                        a private app's opened and decrypted, anyone else's a redirect to the gateway
 //   GET /repos?q=&publisher=&k=  with CONFIG.index "repos": { stitch, repos }, by meaning, or newest change first
 //   POST /publish        { repo?, record, file?, pin? } into the bearer's own repo, on their fangorn.network grant; the app pays the
 //                        gas, up to CONFIG.publishPerDay a day (unset: off). See src/indexer/publisher.js.
@@ -37,7 +39,10 @@ import { d1Index, CHANGES_PER_RUN } from "../search/d1.js";
 import { d1Repos } from "../search/repos.js";
 import { publishView } from "../core/view.js";
 import { mcpCall, BASE, REPOS_INSTRUCTIONS } from "./mcp.js";
-import { publish, grantOf, FANGORN } from "./publisher.js";
+import { serveRead } from "./reads.js";
+import { stitchFilter } from "@fangorn-network/sdk";
+import { publish, FANGORN } from "./publisher.js";
+import { privateGate } from "./private.js";
 import { checkerOf, fileOf, gatesOf, listOf } from "../core/validate.js";
 import { networkOf, fangornOf, fangornUrl, ORIGIN_HEADER } from "./env.js";
 import { paywallFor, NO_CHARGE, PAYMENT_HEADERS, FACILITATOR } from "./paywall.js";
@@ -71,35 +76,8 @@ const encode = (env, prompt) => async (texts) =>
     (await env.AI.run(AI_MODEL, { text: texts.map((t) => prompt + t) })).data.map((v) => matryoshka(v));
 const CORS = { "access-control-allow-origin": "*", "access-control-allow-headers": `content-type, authorization, mcp-protocol-version, ${PAYMENT_HEADERS.request}`, "access-control-allow-methods": "GET, POST", "access-control-expose-headers": PAYMENT_HEADERS.expose };
 const json = (v, status = 200) => new Response(JSON.stringify(v), { status, headers: { "content-type": "application/json", "access-control-allow-origin": "*" } });
-// A private app (CONFIG.private) answers only its owner (env.OWNER, set by the pool), with their own Fangorn token as the
-// bearer: /api/grant must say it's a global token (kind "global") with the `me` scope (one listing no scopes is from
-// before them, and has all). An app grant isn't taken, even the owner's: the person
-// gave it to some app for that app's repos, and that app mustn't read this one with it. /api.json stays open, so a client
-// can see what the app is; /publish checks its own grant. Whose a token is, is kept a minute per isolate (so a revoked
-// token reads for up to a minute more).
-const OPEN_TO_ALL = new Set(["/api.json", "/publish"]);
-const GRANT_TTL = 60_000;
-const whose = new Map();
-async function ownTokenOf(token, base) {
-    const key = `${base} ${token}`, hit = whose.get(key);
-    if (hit && hit.until > Date.now()) return hit.address;
-    const g = await grantOf(token, base).catch(() => null);
-    const own = g?.kind === "global" && typeof g.address === "string" && (!Array.isArray(g.scopes) || g.scopes.includes("me"));
-    const address = own ? g.address.toLowerCase() : null;
-    if (whose.size > 1000) whose.clear();
-    whose.set(key, { address, until: Date.now() + GRANT_TTL });
-    return address;
-}
-/** null when `req` may be served, else the 401 or 403 to answer with. */
-async function privateGate(req, env) {
-    if (req.method === "OPTIONS" || OPEN_TO_ALL.has(new URL(req.url).pathname)) return null;
-    const token = req.headers.get("authorization")?.match(/^Bearer\s+(\S+)/i)?.[1];
-    if (!token) return json({ error: "this app is private: send your Fangorn token as the bearer" }, 401);
-    const address = await ownTokenOf(token, fangornUrl(env));
-    if (!address) return json({ error: "this app is private: it takes your own Fangorn token (fgn_g_…, from fangorn.network), not an app's grant" }, 401);
-    if (!env.OWNER || address !== env.OWNER) return json({ error: "this app is private to its owner" }, 403);
-    return null;
-}
+// A private app's gate (src/indexer/private.js): one per isolate, so its cache of whose a token is is shared.
+const gatePrivate = privateGate();
 
 /** The x402 network CONFIG.x402 defaults to: CONFIG.network's chain, as CAIP-2. */
 const x402Network = (env) => `eip155:${networkOf(env).chain.id}`;
@@ -179,7 +157,7 @@ export function indexer({ name, instructions, tools = [] } = {}) {
 
         // With CONFIG.x402, each priced route is paid for before it's served (src/indexer/paywall.js); the rest stay free.
         async fetch(req, env) {
-            if (env.CONFIG.private) { const denied = await privateGate(req, env); if (denied) return denied; }
+            if (env.CONFIG.private) { const denied = await gatePrivate(req, env, fangornUrl(env)); if (denied) return denied; }
             const paywall = paywallFor(env, x402Network(env)), url = new URL(req.url);
             if (!paywall || req.method === "OPTIONS") return worker.serve(req, env, { paywall });
             if (url.pathname !== "/mcp" || req.method !== "POST") return paywall.charge(req, () => worker.serve(req, env, { paywall }));
@@ -254,6 +232,9 @@ export function indexer({ name, instructions, tools = [] } = {}) {
                 const repos = await index.find({ q: q ? (await encode(env, QUERY)([q]))[0] : null, publisher: url.searchParams.get("publisher") || undefined, k });
                 return json({ stitch: (await index.getMeta("stitch"))?.stitch ?? null, repos });
             }
+            // GET /records/… and /file/… (src/indexer/reads.js): one record, or its file, from a repo the app follows.
+            const read = await serveRead(req, { fangorn: fangornOf(env), gateway, index, sealer: env.SEALER, follows: stitchFilter(patternsOf(config)), json });
+            if (read) return read;
             if (url.pathname === "/search") {
                 const q = url.searchParams.get("q")?.trim();
                 if (!q) return json([]);

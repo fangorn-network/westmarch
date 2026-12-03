@@ -1,10 +1,11 @@
 import { test, expect } from "vitest";
 import { memoryNetwork } from "@fangorn-network/sdk/lib/test/testbed.js";
-import { privateKeyToAccount } from "viem/accounts";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { timingSafeEqual } from "node:crypto";
 import pool, { App, Directory, Embeds } from "./index.js";
 import { configOf, newKey, openKey, routeOf, repoKeys } from "./tenant.js";
 import { sealer, isSealed } from "../core/seal.js";
+import { wrapLegacy } from "../core/wrap.js";
 import { BASE } from "../indexer/mcp.js";
 import { domains } from "./domains.js";
 import { d1Index, SCHEMA } from "../search/d1.js";
@@ -101,12 +102,39 @@ test("configOf takes what the pool runs and says why it won't take the rest", ()
     expect(() => configOf("shop", { repos: ["shop"], network: "moon" })).toThrow(/network/);
 });
 
-test("an app's gas key is sealed under the master key, and opens to the address it was made for", async () => {
-    const { address, sealed } = await newKey(MASTER_KEY);
+test("an app's gas key is wrapped for that app under the master key, and opens to the address it was made for", async () => {
+    const { address, sealed } = await newKey(MASTER_KEY, "shop");
     expect(sealed).not.toMatch(/0x[0-9a-f]{64}/);
-    expect(privateKeyToAccount(await openKey(MASTER_KEY, sealed)).address).toBe(address);
-    await expect(openKey("22".repeat(32), sealed)).rejects.toThrow();
-    await expect(newKey("short")).rejects.toThrow(/MASTER_KEY/);
+    expect(sealed.startsWith("v1.")).toBe(true);
+    const opened = await openKey(MASTER_KEY, "shop", sealed);
+    expect(privateKeyToAccount(opened.key).address).toBe(address);
+    expect(opened.rewrapped).toBeNull();
+    await expect(openKey("22".repeat(32), "shop", sealed)).rejects.toThrow();
+    await expect(openKey(MASTER_KEY, "another-app", sealed)).rejects.toThrow(); // another app's storage can't use it
+    await expect(newKey("short", "shop")).rejects.toThrow(/MASTER_KEY/);
+});
+
+test("a gas key wrapped before v1 still opens, and comes back wrapped again as v1 to store", async () => {
+    const key = generatePrivateKey(), legacy = await wrapLegacy(MASTER_KEY, new TextEncoder().encode(key));
+    const { key: opened, rewrapped } = await openKey(MASTER_KEY, "shop", legacy);
+    expect(opened).toBe(key);
+    expect(rewrapped.startsWith("v1.")).toBe(true);
+    expect((await openKey(MASTER_KEY, "shop", rewrapped)).key).toBe(key);
+});
+
+test("a repo key wrapped before v1 still opens, and is stored again as v1 bound to its slot", async () => {
+    const held = new Map(), storage = { get: async (k) => held.get(k), put: async (k, v) => { held.set(k, v); } };
+    const net = { chain: { id: 84532 } }, kRepo = crypto.getRandomValues(new Uint8Array(32)), slot = "repokey:0xabc/me";
+    held.set(slot, { sealed: await wrapLegacy(MASTER_KEY, kRepo), chainId: 84532, registry: "0x00" });
+    const keyFor = repoKeys(MASTER_KEY, "u-x", storage, net, () => true);
+    expect((await keyFor("0xABC", "me")).kRepo).toEqual(kRepo);
+    expect(held.get(slot).sealed.startsWith("v1.")).toBe(true);
+    expect(held.get(slot)).toMatchObject({ chainId: 84532, registry: "0x00" }); // the scope is kept as it was
+    expect((await repoKeys(MASTER_KEY, "u-x", storage, net, () => true)("0xabc", "me")).kRepo).toEqual(kRepo);
+    // the v1 value can't be moved to another repo's slot, or read by another app
+    held.set("repokey:0xabc/notes", held.get(slot));
+    await expect(repoKeys(MASTER_KEY, "u-x", storage, net, () => true)("0xabc", "notes")).rejects.toThrow();
+    await expect(repoKeys(MASTER_KEY, "u-y", storage, net, () => true)("0xabc", "me")).rejects.toThrow();
 });
 
 test("routeOf: by host under the zone, else by /apps/<name>/ path, told its public base; a client's own base is dropped", () => {
@@ -395,7 +423,7 @@ test("a private app: what it seals is indexed decrypted, served only to its publ
     const app = await env.APPS.instance("u-x");
     // alice's records, sealed under the app's key for her repo (as its /publish seals them)
     const sepolia = (await import("@fangorn-network/sdk")).SupportedNetworks.baseSepolia;
-    const s = sealer(repoKeys(MASTER_KEY, app.ctx.storage, sepolia, () => true));
+    const s = sealer(repoKeys(MASTER_KEY, "u-x", app.ctx.storage, sepolia, () => true));
     await alice.initRepo("me");
     await alice.uploadBatch("me", [{ id: "plans", type: "note", payload: await s.seal(me, "me", "plans", { title: "secret garden plans" }) }]);
     expect(isSealed((await indexer.engine.readRecord(me, "me", "plans")).payload)).toBe(true);
@@ -406,15 +434,21 @@ test("a private app: what it seals is indexed decrypted, served only to its publ
     expect(await status(env, "u-x")).toMatchObject({ records: 1, embedded: 1, embedCache: null, lastError: null }); // not in the shared cache
 
     const real = globalThis.fetch;
+    const audiences = [];
     globalThis.fetch = async (url, init) => {
+        const aud = new URL(url).searchParams.get("aud");
+        audiences.push(aud);
         const grant = {
             "Bearer fgn_g_alice": { address: me, kind: "global" },
+            "Bearer fgn_g_alice_for_shop": { address: me, kind: "global", scopes: ["me"], aud: ["site", "pool:shop"] }, // her token, made for another app
+            "Bearer fgn_g_alice_for_ux": { address: me, kind: "global", scopes: ["me"], aud: ["site", "pool:u-x"] },
             "Bearer fgn_g_bob": { address: "0x00000000000000000000000000000000000000b0", kind: "global" },
             "Bearer fgn_alice_other_app": { address: me, app: "https://other.app", repos: ["stuff"] }, // alice's grant to another app
             "Bearer fgn_g_alice_data": { address: me, kind: "global", scopes: ["me"] },
             "Bearer fgn_g_alice_noread": { address: me, kind: "global", scopes: ["apps"] },
         }[init?.headers?.authorization];
-        return new Response(JSON.stringify(grant ?? { error: "no such grant" }), { status: grant ? 200 : 401, headers: { "content-type": "application/json" } });
+        const ok = grant && (!grant.aud || grant.aud.includes(aud)); // fangorn.network answers only for the token's audience
+        return new Response(JSON.stringify(ok ? grant : { error: "no such grant" }), { status: ok ? 200 : 401, headers: { "content-type": "application/json" } });
     };
     const as = (token, url) => pool.fetch(new Request(url, { headers: token ? { authorization: `Bearer ${token}` } : {} }), env);
     try {
@@ -426,6 +460,15 @@ test("a private app: what it seals is indexed decrypted, served only to its publ
         expect((await as("fgn_g_bob", "https://u-x.pool.test/view.json")).status).toBe(403);
         expect((await as("fgn_g_bob", "https://u-x.pool.test/search?q=garden")).status).toBe(403);
         expect((await as(null, "https://u-x.pool.test/api.json")).status).toBe(200); // what the app is stays public
+        expect((await as("fgn_g_alice_for_shop", "https://u-x.pool.test/view.json")).status).toBe(401); // made for another app
+        expect((await as("fgn_g_alice_for_ux", "https://u-x.pool.test/view.json")).status).toBe(200); // made for this one
+        expect(audiences.filter(Boolean).every((a) => a === "pool:u-x")).toBe(true); // it asks with its own name
+        // the read routes (src/indexer/reads.js) are behind the same gate: a record or file of hers is hers to read
+        for (const path of [`/records/${me}/me/plans`, `/file/${me}/me/plans`]) {
+            expect((await as(null, `https://u-x.pool.test${path}`)).status).toBe(401);
+            expect((await as("fgn_alice_other_app", `https://u-x.pool.test${path}`)).status).toBe(401);
+            expect((await as("fgn_g_bob", `https://u-x.pool.test${path}`)).status).toBe(403);
+        }
         expect((await (await as("fgn_g_alice", "https://u-x.pool.test/view.json")).json()).records.map((r) => r.payload)).toEqual([{ title: "secret garden plans" }]);
         expect((await (await as("fgn_g_alice", "https://u-x.pool.test/search?q=garden")).json()).map((h) => h.id)).toEqual(["plans"]);
         const mcp = await pool.fetch(new Request("https://u-x.pool.test/mcp", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) }), env);
@@ -446,10 +489,12 @@ test("a private app: what it seals is indexed decrypted, served only to its publ
         await app.alarm();
         const bobView = await (await as("fgn_g_bob", "https://u-x.pool.test/view.json")).json();
         expect(bobView.records.map((r) => isSealed(r.payload))).toEqual([true]);
+        // no key for alice's repo here: her records stay sealed, and that's not a failure to report
+        expect(await status(env, "u-x")).toMatchObject({ openFailures: 0, lastOpenFailure: null });
     } finally { globalThis.fetch = real; }
 
     // keys only for the repos an app follows: nothing to open or seal any other repo's records with
-    const others = sealer(repoKeys(MASTER_KEY, app.ctx.storage, sepolia, (p, r) => r === "elsewhere"));
+    const others = sealer(repoKeys(MASTER_KEY, "u-x", app.ctx.storage, sepolia, (p, r) => r === "elsewhere"));
     expect(isSealed((await BASE.get.run({ publisher: me, repo: "me", id: "plans" }, { fangorn: indexer, gateway: "https://g", sealer: others })).payload)).toBe(true);
     await expect(others.seal(me, "me", "x", { a: 1 })).rejects.toThrow(/only the repos it follows/);
 
