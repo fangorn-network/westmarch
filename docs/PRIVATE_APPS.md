@@ -1,7 +1,6 @@
 # Private apps: the scheme
 
-A private app seals what is published through it, indexes the plaintext, and serves it only to its owner. This is
-the base for paid apps: publishers publish into an app, and its owner reads and sells what they publish.
+A private app seals all data that gets published through it, indexes the plaintext, and serves it only to its owner. This is, more or less, exactly how an application/platform operates today. This is a precursor for paid apps: publishers publish "into" an app, and its owner reads and sells what they publish.
 
 ## Notation
 
