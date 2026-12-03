@@ -63,7 +63,7 @@ export async function admin(req, env, name, action, { cf = domainsOn(env) && dom
         if ((await directory.list({ owner })).length >= cap) return json({ error: `${cap} apps per owner: remove one first` }, 409);
     }
     let status;
-    try { status = await app.configure(name, input); }
+    try { status = await app.configure(name, input, { owner: entry?.owner ?? owner }); }
     catch (e) { return json({ error: String(e?.message ?? e) }, 400); }
     // Its hostname: on failure the app still runs, by path, and the error says why.
     if (cf && !status.hostname && new URL(req.url).searchParams.get("hostname") !== "none") {

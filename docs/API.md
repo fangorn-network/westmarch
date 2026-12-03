@@ -13,12 +13,16 @@ The same spec as OpenAPI 3.1, for Swagger UI, Redoc or a client generator: [open
 | `GET` | [`/api.json`](#get-apijson) | What this deployment is and how to use it | none |
 | `GET` | [`/view.json`](#get-viewjson) | The whole index | none |
 | `GET` | [`/search`](#get-search) | Records by relevance | none |
+| `GET` | [`/records/{publisher}/{repo}/{id}`](#get-recordspublisherrepoid) | One record's current version, live | none |
+| `GET` | [`/file/{publisher}/{repo}/{id}`](#get-filepublisherrepoid) | A record's file | none |
 | `POST` | [`/publish`](#post-publish) | Publish records into the bearer's own repos: one record, one commit, or one commit per repo in one transaction | grant |
 | `POST` | [`/mcp`](#post-mcp) | MCP server: `search`, `repos`, `get`, `publish` | grant, for `publish` |
 
 Any route, and any MCP tool, can also be priced: see [Payment](#payment).
 
 ### Authentication
+
+**private** (`Config.private`): every route but `/api.json` and `/publish` takes the owner's own Fangorn token (`fgn_g_…`, with the `me` scope) as `Authorization: Bearer <token>`, and nothing else: no token is `401`, another person's is `403`. An app's grant is refused, even the owner's.
 
 **grant** (`http`, scheme `bearer`): a fangorn.network grant token, as `Authorization: Bearer <token>`. A person gets one at the deployment's `connect` URL ([`Manifest`](#manifest)). It lets the app publish to the listed repos of *their* account, on their signature: fangorn.network signs each update with their wallet, and the Worker never holds their keys.
 
@@ -116,6 +120,37 @@ Hybrid search combines the semantic and FTS5 rankings by reciprocal rank. Each h
 | Status | Body | Description |
 |---|---|---|
 | `200` | [`Hit`](#hit)`[]` | Best first |
+
+---
+
+### `GET /records/{publisher}/{repo}/{id}`
+
+One record's current version, read live from Fangorn (as the MCP tool [`get`](#tool-get), without inlining its file). Only repos the app follows. A record ID may contain `/`. With checks configured, a version that hasn't passed them isn't served. A private app's sealed payload comes back opened, with `cache-control: private, no-store`.
+
+**Responses**
+
+| Status | Body | Description |
+|---|---|---|
+| `200` | [`Record`](#record), with `publisher`, `repo` and `head` | |
+| `400` | `{ error }` | Not `/records/<0x address>/<repo>/<id>` |
+| `404` | `{ error }` | No such record, a repo the app doesn't follow, or a version its checks haven't passed |
+
+---
+
+### `GET /file/{publisher}/{repo}/{id}`
+
+The file a record's `payload.src` names. A public app redirects (`302`) to the IPFS gateway. A private app sends the decrypted bytes: `content-type` is the payload's `mime` (JSON when there's none, `application/octet-stream` when it's malformed). `content-disposition` names the payload's `title` or `name`, else the ID.
+
+Files are content their publisher chose, so they never render as a page: every response is an `attachment`, with `x-content-type-options: nosniff` and `content-security-policy: default-src 'none'; sandbox`. With `?inline=1`, raster images (PNG, JPEG, GIF, WebP, AVIF) are sent `inline`. SVG isn't a raster image.
+
+**Responses**
+
+| Status | Body | Description |
+|---|---|---|
+| `200` | the file's bytes | A private app's file |
+| `302` | | A public app's file, at the gateway |
+| `404` | `{ error }` | As `/records`, or the record has no file |
+| `502` | `{ error }` | The file didn't open with the app's key, or storage didn't answer |
 
 ---
 
@@ -274,11 +309,12 @@ The Worker's `CONFIG` var. In the ops repo, one `apps.json` entry per app, with 
 | `grantPerDay` | integer | no | The daily signature cap the connect link asks each person to approve (fangorn.network's default: 100, up to 10,000) |
 | `name` | string | no | Shown to agents and on the connect page |
 | `instructions` | string | no | Told to agents at MCP `initialize`. `{gateway}` is replaced with the network's IPFS gateway |
-| `index` | string | no | `"repos"`: index repos, not records: one row per repo (head and agent card). MCP tools become `find`, `repo`, `read`, and `GET /repos?q=&publisher=&k=` returns `{ stitch, repos }`. With `follow: ["*"]`, Fangorn's registry. Don't combine with `publishView` and `"*"` (each publish moves the root again) |
+| `index` | string | no | `"repos"`: index repos, not records: one row per repo (head and agent card). MCP tools become `find`, `repo`, `read`, plus `tools` and `call`, which forward to the MCP server a repo's card names (https only, no caller credentials, one hop, 25 s timeout, 60k-character cap), and `GET /repos?q=&publisher=&k=` returns `{ stitch, repos }`. With `follow: ["*"]`, Fangorn's registry. Don't combine with `publishView` and `"*"` (each publish moves the root again) |
 | `types` | object | no | `{ "<type>": "<what a record of this type is>" }`, or `{ "<type>": { "description", "schema"?, "rules"? } }`: that type's own checks, run after the base `schema` and `rules`. Documents `type` in `search` and `publish`; when set, `publish` refuses any other type, and so does the index when the app has any checks |
 | `schema` | object \| string | no | The base: a JSON Schema (2020-12) every payload must match, whatever its type, inline or as its CID (inlined at deploy). A type's `schema` takes the same forms |
 | `rules` | rule \| rule[] | no | The base checks, run on every record. A rule is `{ "check": "<publisher>/<repo>/<id>", "with": { …params } }`, or a bundle's CID. A type's `rules` take the same form and run after these. See [Checks](#checks) |
 | `x402` | object | no | Prices: `{ payTo, network?, facilitator?, routes }`. `routes` maps `"METHOD /path"` to a price (`"$0.01"`) or `{ price, description?, payTo?, network? }`. `network` is CAIP-2 (default: `network`'s chain, e.g. `eip155:84532`); `facilitator` defaults to `https://x402.org/facilitator`. See [Payment](#payment) |
+| `private` | boolean | no | Pool only. Records published through the app are sealed with the SDK's paid-field scheme (a random key per publisher/repo, held by the app; each record's key derived from it) before they reach storage or the chain, indexed decrypted, and served only to the app's owner (set by `x-westmarch-owner` when it's made; a private app without one is refused): every route but `/api.json` and `/publish` needs the owner's own Fangorn token with the `me` scope (`Authorization: Bearer fgn_g_…`; a token listing no scopes has all; app grants aren't taken), else `401`/`403`. MCP `get` returns the record and its file decrypted (a sealed file has no usable gateway url). It may follow other publishers, who then publish into it: their records are sealed with the app's keys and read by its owner (the basis for selling them). It holds keys only for the repos it follows. A removed app's keys are kept for its owner to make it again, and dropped when anyone else takes the name. Not with `publishView` or `x402` (yet). The app's texts stay out of the pool's shared embedding cache |
 
 ### Checks
 
@@ -436,7 +472,7 @@ At most 5 MB decoded. Its CID is set as `payload.src`, overwriting any given one
 - **Owners.** With `x-westmarch-owner: 0x…` as well (a front end acting for a person), `/_pool/apps` is only that owner's: the list is theirs, a new app becomes theirs, and any other app is `404`. `APPS_PER_OWNER` (default 3) caps how many they have (`409` past it). Without the header, an operator sees and changes every app, and an update keeps an app's owner.
 - **Hostnames.** `PUT …?hostname=none` makes none: the app is reached only by path (through a front end).
 - **Names.** Lowercase letters, digits and dashes, up to 58, and not reserved (`pool`, `www`, `registry`, …). Else `400`.
-- **Config.** A [`Config`](#config), minus `rules` and `index`, which the pool doesn't run. `x402` is checked (every route needs a price, a `payTo` and a network). Schemas must be inline JSON Schema. Following `*` is the registry's job. A config the pool won't take is a `400` saying why. `name` defaults to the app's name.
+- **Config.** A [`Config`](#config), minus `rules` and `index`, which the pool doesn't run. `private` is the pool's alone. Removing an app keeps a private app's repo keys, so the same app made again still reads what it sealed. `x402` is checked (every route needs a price, a `payTo` and a network). Schemas must be inline JSON Schema. Following `*` is the registry's job. A config the pool won't take is a `400` saying why. `name` defaults to the app's name.
 - **Errors.** An unknown app is `404`. Every error body is an [`Error`](#error).
 - **Path routing.** An app reached by path is told its public base in the `x-westmarch-origin` header, so its [`Manifest`](#manifest) URLs carry the path. The pool sets that header itself and drops any a client sends.
 

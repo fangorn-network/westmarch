@@ -5,6 +5,8 @@ import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { UPDATE_TYPES } from "@fangorn-network/sdk/lib/contracts/data-registry/index.js";
 import { publishAs, publish, grantOf, signerFor, batchSignerFor } from "./publisher.js";
 import { relayEach } from "../core/multicall.js";
+import { newRepoKey } from "@fangorn-network/sdk";
+import { sealer, isSealed } from "../core/seal.js";
 
 test("the app publishes into the publisher's own repo, on the publisher's signature only", async () => {
     const net = memoryNetwork();
@@ -165,6 +167,36 @@ test("POST /publish: many records in one commit, and commits to many repos (by p
         expect(await status(publish(on, "fgn_alice", { records: [ev(0)] }))).toBe(404);                                        // a prefix isn't a default repo
         expect(await status(publish(on, "fgn_alice", { repo: "lb-a", records: [ev(0)], file: { json: {} } }))).toBe(400);
         expect(await status(publish({ ...on, config: { repos: ["lb-*", "x-*"], publishPerDay: 9 } }, "fgn_alice", { repo: "x-1", records: [ev(0)] }))).toBe(403); // the app's, not granted
+    } finally { restore(); }
+});
+
+test("POST /publish in a private app: the check sees the record as sent, the chain and storage only ciphertext", async () => {
+    const net = memoryNetwork(), app = await net.client(), alice = privateKeyToAccount(generatePrivateKey());
+    const meta = new Map(), restore = fakeFangornNetwork(alice, ["me"]), seen = [];
+    const held = { kRepo: newRepoKey(), chainId: 84532, registry: "0x00000000000000000000000000000000000000cc" }, made = [];
+    const s = sealer(async (publisher, repo, { create }) => (create && made.push(`${publisher}/${repo}`), held));
+    const check = async (record) => (seen.push(structuredClone(record)), null);
+    const on = { fangorn: app, config: { repos: ["me"], publishPerDay: 9 }, meta: { get: async (k) => meta.get(k), set: async (k, v) => meta.set(k, v) }, check, base: "https://f", domain: MEM_DOMAIN, sealer: s };
+    const me = alice.address.toLowerCase(), raw8 = (src) => app.getStorage().getFile(src);
+    try {
+        const r = await publish(on, "fgn_alice", { record: { id: "n1", type: "note", payload: { title: "secret plans" } } });
+        expect(seen[0].payload).toEqual({ title: "secret plans" });
+        const landed = await app.engine.readRecord(alice.address, "me", "n1");
+        expect(landed.cid).toBe(r.cid);
+        expect(isSealed(landed.payload)).toBe(true);
+        expect(JSON.stringify(landed.payload)).not.toMatch(/secret/);
+        expect(await s.open(me, "me", "n1", landed.payload)).toEqual({ title: "secret plans" });
+        expect(made).toEqual([`${me}/me`]);
+
+        // a file: sealed before the upload; its src and mime are inside the sealed payload
+        const f = await publish(on, "fgn_alice", { record: { id: "doc", type: "note", payload: { title: "doc" } }, file: { json: { body: "private body" } } });
+        const stored = await raw8(f.src);
+        expect(new TextDecoder().decode(stored)).not.toMatch(/private body/);
+        expect(JSON.parse(new TextDecoder().decode(await s.openFile(me, "me", "doc", stored)))).toEqual({ body: "private body" });
+        const doc = await s.open(me, "me", "doc", (await app.engine.readRecord(alice.address, "me", "doc")).payload);
+        expect(doc).toEqual({ title: "doc", src: f.src });
+        const bin = await publish(on, "fgn_alice", { record: { id: "img", type: "note", payload: {} }, file: { base64: btoa("\x01\x02"), mime: "image/png" } });
+        expect(await s.open(me, "me", "img", (await app.engine.readRecord(alice.address, "me", "img")).payload)).toEqual({ src: bin.src, mime: "image/png" });
     } finally { restore(); }
 });
 

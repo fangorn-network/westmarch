@@ -12,6 +12,8 @@
 //                        With CONFIG.publishView, each new root's view also goes to Fangorn (storage, and a `view`
 //                        record in that repo), so a static page hosted anywhere finds it on chain.
 //   GET /search?q=&k=&type=  records by meaning: the query embedded here, by the same model as the rows
+//   GET /records/<publisher>/<repo>/<id>  one record, live; GET /file/<publisher>/<repo>/<id>  its file (src/indexer/reads.js):
+//                        a private app's opened and decrypted, anyone else's a redirect to the gateway
 //   GET /repos?q=&publisher=&k=  with CONFIG.index "repos": { stitch, repos }, by meaning, or newest change first
 //   POST /publish        { repo?, record, file?, pin? } into the bearer's own repo, on their fangorn.network grant; the app pays the
 //                        gas, up to CONFIG.publishPerDay a day (unset: off). See src/indexer/publisher.js.
@@ -37,7 +39,11 @@ import { d1Index, CHANGES_PER_RUN } from "../search/d1.js";
 import { d1Repos } from "../search/repos.js";
 import { publishView } from "../core/view.js";
 import { mcpCall, BASE, REPOS_INSTRUCTIONS } from "./mcp.js";
+import { serveRead } from "./reads.js";
+import { stitchFilter } from "@fangorn-network/sdk";
 import { publish, FANGORN } from "./publisher.js";
+import { privateGate } from "./private.js";
+import { FORWARDED } from "./linked.js";
 import { checkerOf, fileOf, gatesOf, listOf } from "../core/validate.js";
 import { networkOf, fangornOf, fangornUrl, ORIGIN_HEADER } from "./env.js";
 import { paywallFor, NO_CHARGE, PAYMENT_HEADERS, FACILITATOR } from "./paywall.js";
@@ -66,11 +72,14 @@ const GATE_MARGIN = 30n;
  * The index CONFIG.index names: "repos" (a row per repo: head and card, src/search/repos.js), else records (src/search/d1.js), gated
  * by `gate` (gatesOf(CONFIG)): with schemas or rules in CONFIG, it serves only records that passed them.
  */
-export const indexOf = (env, fangorn, gate, perRun) => (env.CONFIG.index === "repos" ? d1Repos : d1Index)({ db: env.DB, fangorn, gate, perRun });
+export const indexOf = (env, fangorn, gate, perRun) => (env.CONFIG.index === "repos" ? d1Repos : d1Index)({ db: env.DB, fangorn, gate, perRun, open: env.SEALER?.open });
 const encode = (env, prompt) => async (texts) =>
     (await env.AI.run(AI_MODEL, { text: texts.map((t) => prompt + t) })).data.map((v) => matryoshka(v));
 const CORS = { "access-control-allow-origin": "*", "access-control-allow-headers": `content-type, authorization, mcp-protocol-version, ${PAYMENT_HEADERS.request}`, "access-control-allow-methods": "GET, POST", "access-control-expose-headers": PAYMENT_HEADERS.expose };
 const json = (v, status = 200) => new Response(JSON.stringify(v), { status, headers: { "content-type": "application/json", "access-control-allow-origin": "*" } });
+// A private app's gate (src/indexer/private.js): one per isolate, so its cache of whose a token is is shared.
+const gatePrivate = privateGate();
+
 /** The x402 network CONFIG.x402 defaults to: CONFIG.network's chain, as CAIP-2. */
 const x402Network = (env) => `eip155:${networkOf(env).chain.id}`;
 
@@ -132,7 +141,7 @@ export async function update(env, log = console.log, { fangorn = fangornOf(env),
     // failed run retries.
     // ponytail: a backfill under a new checker publishes once a run until it's through; skip while records are unchecked if that gas matters
     const s = await index.getMeta("stitch"), version = s && `${s.root}:${(await index.getMeta("verdicts")) ?? ""}`;
-    if (config.publishView && s && version !== await index.getMeta("published")) {
+    if (config.publishView && !config.private && s && version !== await index.getMeta("published")) {
         const view = { root: s.root, stitch: s.stitch, gateway: networkOf(env).ipfsGateway, records: await index.rows(), ...(gate && { refused: await index.refused() }) };
         log(`view published: ${await publishView(fangorn, config.publishView, view)}`);
         await index.setMeta("published", version);
@@ -149,6 +158,7 @@ export function indexer({ name, instructions, tools = [] } = {}) {
 
         // With CONFIG.x402, each priced route is paid for before it's served (src/indexer/paywall.js); the rest stay free.
         async fetch(req, env) {
+            if (env.CONFIG.private) { const denied = await gatePrivate(req, env, fangornUrl(env)); if (denied) return denied; }
             const paywall = paywallFor(env, x402Network(env)), url = new URL(req.url);
             if (!paywall || req.method === "OPTIONS") return worker.serve(req, env, { paywall });
             if (url.pathname !== "/mcp" || req.method !== "POST") return paywall.charge(req, () => worker.serve(req, env, { paywall }));
@@ -193,13 +203,14 @@ export function indexer({ name, instructions, tools = [] } = {}) {
                 if (Array.isArray(msg)) return json({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "one message per request" } }, 400);
                 const fangorn = fangornOf(env), repos = config.index === "repos", told = instructions ?? config.instructions ?? (repos ? REPOS_INSTRUCTIONS : undefined);
                 const answer = await mcpCall({
-                    index, fangorn, gateway, env, origin,
+                    index, fangorn, gateway, env, origin, sealer: env.SEALER,
                     auth: req.headers.get("authorization")?.match(/^Bearer\s+(\S+)/i)?.[1],
+                    forwarded: req.headers.has(FORWARDED),
                     query: async (q) => (await encode(env, QUERY)([q]))[0],
                     name: appName,
                     instructions: typeof told === "function" ? told(gateway) : told?.replaceAll("{gateway}", gateway),
                     types: config.types, repos,
-                    ...(config.publishPerDay && { publish: (token, body) => publish({ fangorn, config, meta, check: checkOf(env), base: fangornUrl(env) }, token, body), connect: info().connect }),
+                    ...(config.publishPerDay && { publish: (token, body) => publish({ fangorn, config, meta, check: checkOf(env), base: fangornUrl(env), sealer: env.SEALER }, token, body), connect: info().connect }),
                     tools,
                 }, msg);
                 if (!answer) return new Response(null, { status: 202, headers: { "access-control-allow-origin": "*" } });
@@ -215,7 +226,7 @@ export function indexer({ name, instructions, tools = [] } = {}) {
                 if (!token) return json({ error: "a fangorn.network grant token is the bearer" }, 401);
                 const body = await req.json().catch(() => null);
                 const fangorn = fangornOf(env);
-                try { return json(await publish({ fangorn, config, meta, check: checkOf(env), base: fangornUrl(env) }, token, body ?? {})); }
+                try { return json(await publish({ fangorn, config, meta, check: checkOf(env), base: fangornUrl(env), sealer: env.SEALER }, token, body ?? {})); }
                 catch (e) { return json({ error: e.message }, e.status ?? 502); }
             }
             if (url.pathname === "/repos" && index.find) {
@@ -223,6 +234,9 @@ export function indexer({ name, instructions, tools = [] } = {}) {
                 const repos = await index.find({ q: q ? (await encode(env, QUERY)([q]))[0] : null, publisher: url.searchParams.get("publisher") || undefined, k });
                 return json({ stitch: (await index.getMeta("stitch"))?.stitch ?? null, repos });
             }
+            // GET /records/… and /file/… (src/indexer/reads.js): one record, or its file, from a repo the app follows.
+            const read = await serveRead(req, { fangorn: fangornOf(env), gateway, index, sealer: env.SEALER, follows: stitchFilter(patternsOf(config)), json });
+            if (read) return read;
             if (url.pathname === "/search") {
                 const q = url.searchParams.get("q")?.trim();
                 if (!q) return json([]);
