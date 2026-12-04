@@ -6,6 +6,7 @@
 import { textOf } from "../embed/local.js";
 import { lexicalTerms, fuseRanks } from "./ranking.js";
 import { gateFor } from "../core/validate.js";
+import { fit, tally, labelOf, SAMPLE } from "./centroids.js";
 
 export const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
@@ -283,6 +284,56 @@ export function d1Index({ db, fangorn, gate = null, perRun = CHANGES_PER_RUN, op
             const { results } = await db.prepare("SELECT rowid, vec FROM records WHERE typeof(vec) = 'text' LIMIT ?").bind(max).all();
             if (results.length) await db.batch(results.map((r) => db.prepare("UPDATE records SET vec = ? WHERE rowid = ?").bind(pack(JSON.parse(r.vec)), r.rowid)));
             return results.length;
+        },
+
+        /** Whether a served record still has no vector: the gist waits for none. */
+        async unembedded() {
+            return Boolean(await db.prepare(`SELECT 1 FROM records WHERE vec IS NULL AND ${allowed} LIMIT 1`).bind(...args).first());
+        },
+
+        /**
+         * The gist (src/search/centroids.js) of every served record that has a vector: clusters by meaning, each with its
+         * terms, types and nearest records ({ publisher, repo, id, type, label, score }). `seed` makes it repeatable.
+         * Two passes, a page at a time, so memory doesn't grow with the index: the vectors and text of about `sample` records
+         * (every nth rowid) to fit on, then every vector, tallied and dropped.
+         */
+        async gist({ seed = 0, page = 2000, sample = SAMPLE } = {}) {
+            const { n } = await db.prepare(`SELECT count(*) AS n FROM records WHERE vec IS NOT NULL AND ${allowed}`).bind(...args).first();
+            if (!n) return { records: 0, k: 0, clusters: [] };
+            const pages = async function* (cols, where = "1", extra = []) {
+                for (let after = 0; ;) {
+                    const { results } = await db.prepare(`SELECT rowid, ${cols} FROM records WHERE vec IS NOT NULL AND rowid > ? AND ${where} AND ${allowed}
+                        ORDER BY rowid LIMIT ?`).bind(after, ...extra, ...args, page).all();
+                    yield results;
+                    if (results.length < page) return;
+                    after = results.at(-1).rowid;
+                }
+            };
+            const every = Math.max(1, Math.ceil(n / sample)), fitOn = [];
+            // Every nth rowid; if gaps left none, the first rows.
+            for (const step of every > 1 ? [every, 1] : [1]) {
+                for await (const rows of pages("vec, substr(text, 1, 2000) AS text", "rowid % ? = 0", [step])) {
+                    for (const r of rows) if (fitOn.length < sample) fitOn.push({ vec: unpack(r.vec), text: r.text });
+                    if (fitOn.length >= sample) break;
+                }
+                if (fitOn.length) break;
+            }
+            const t = tally(fit(fitOn.map((r) => r.vec), { records: n, seed }));
+            for (const r of fitOn.splice(0)) t.words(r.vec, r.text);
+            for await (const rows of pages("vec, type")) for (const r of rows) t.add({ key: r.rowid, vec: unpack(r.vec), type: r.type });
+            const gist = t.result();
+            const keys = gist.clusters.flatMap((c) => c.exemplars.map((e) => e.key)), byRow = new Map();
+            for (let i = 0; i < keys.length; i += IDS_PER_QUERY) {
+                const ids = keys.slice(i, i + IDS_PER_QUERY);
+                const { results } = await db.prepare(`SELECT rowid, publisher, repo, id, type, payload, substr(text, 1, 500) AS text FROM records
+                    WHERE rowid IN (${ids.map(() => "?").join(", ")})`).bind(...ids).all();
+                for (const r of results) byRow.set(r.rowid, r);
+            }
+            for (const c of gist.clusters) c.exemplars = c.exemplars.flatMap(({ key, score }) => {
+                const r = byRow.get(key);
+                return r ? [{ publisher: r.publisher, repo: r.repo, id: r.id, type: r.type, label: labelOf(JSON.parse(r.payload), r.text), score }] : [];
+            });
+            return gist;
         },
 
         /** Semantic, lexical or hybrid ranking over the current indexed records. */

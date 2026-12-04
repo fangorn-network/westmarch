@@ -12,11 +12,12 @@ The same spec as OpenAPI 3.1, for Swagger UI, Redoc or a client generator: [open
 |---|---|---|---|
 | `GET` | [`/api.json`](#get-apijson) | What this deployment is and how to use it | none |
 | `GET` | [`/view.json`](#get-viewjson) | The whole index | none |
+| `GET` | [`/centroids.json`](#get-centroidsjson) | The gist: records clustered by meaning | none |
 | `GET` | [`/search`](#get-search) | Records by relevance | none |
 | `GET` | [`/records/{publisher}/{repo}/{id}`](#get-recordspublisherrepoid) | One record's current version, live | none |
 | `GET` | [`/file/{publisher}/{repo}/{id}`](#get-filepublisherrepoid) | A record's file | none |
 | `POST` | [`/publish`](#post-publish) | Publish records into the bearer's own repos: one record, one commit, or one commit per repo in one transaction | grant |
-| `POST` | [`/mcp`](#post-mcp) | MCP server: `search`, `repos`, `get`, `publish` | grant, for `publish` |
+| `POST` | [`/mcp`](#post-mcp) | MCP server: `search`, `gist`, `repos`, `get`, `publish` | grant, for `publish` |
 
 Any route, and any MCP tool, can also be priced: see [Payment](#payment).
 
@@ -98,6 +99,25 @@ The whole index: every record, the stitch it was built from, and the gateway.
 |---|---|---|
 | `200` | [`View`](#view) | The index |
 | `404` | [`Error`](#error) | Not indexed yet: the first cron run (within a minute of deploying) hasn't finished |
+
+---
+
+### `GET /centroids.json`
+
+The gist of the index: its records clustered by meaning (spherical k-means over the same vectors search ranks by), biggest cluster first, each with the words that set it apart and the records nearest its centre. For "what's in here, and how much of each?", which top-k search can't answer. The cron remakes it when the root (or a verdict) moved, every served record has a vector, and no update is split over runs; at most every 10 minutes, so it can trail the index by that much.
+
+Always free: a preview of what the app holds. `Config.x402` never charges it, whatever its routes match (`GET /*`, or `GET /centroids.json` itself).
+
+**Security:** none, except on a private app, whose access check covers every route
+
+**Parameters:** none
+
+**Responses**
+
+| Status | Body | Description |
+|---|---|---|
+| `200` | [`Gist`](#gist) | The clusters |
+| `404` | [`Error`](#error) | No gist yet: not indexed, still embedding, or a repos index (`Config.index` `"repos"`), which has none |
 
 ---
 
@@ -257,6 +277,14 @@ Records ranked by relevance, as [`GET /search`](#get-search). When `Config.types
 
 **Result:** [`Hit`](#hit)`[]`
 
+#### Tool `gist`
+
+What the index holds, at a glance: [`GET /centroids.json`](#get-centroidsjson) without the `centroid` vectors. An error before the first gist is made. Always free, like the route: `POST /mcp` or `POST /mcp/gist` in `Config.x402` doesn't charge it. An app tool named `gist` replaces it and is priced as the app says.
+
+**Arguments:** none
+
+**Result:** [`Gist`](#gist)
+
 #### Tool `repos`
 
 Every indexed repo.
@@ -355,6 +383,29 @@ The checks run on every `publish`, before any gas, and on every record the index
 | `gateway` | string | yes | IPFS gateway base URL |
 | `records` | [`Row`](#row)`[]` | yes | Every indexed record (with schemas or rules in `Config`: every one that passed them) |
 | `refused` | `{ publisher, repo, id, cid, reason }[]` | with schemas or rules | The records the app's checks refused, and why. Records not yet checked are in neither list |
+
+### Gist
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `root` | string | yes | The stitch's root it was made from |
+| `computed` | string | yes | When, ISO 8601 |
+| `records` | integer | yes | How many records it covers: every served record with a vector |
+| `k` | integer | yes | How many clusters: √(records/2), from 1 to 24 |
+| `clusters` | [`Cluster`](#cluster)`[]` | yes | Biggest first |
+
+### Cluster
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `id` | integer | yes | Its place in `clusters`; not stable across gists |
+| `size` | integer | yes | Records nearest this centre |
+| `share` | number | yes | `size / records`, to 3 places |
+| `cohesion` | number | yes | Mean cosine of its records to the centre, 0–1: how alike they are |
+| `terms` | string[] | yes | Up to 8 words that set it apart (c-TF-IDF over the payloads' values, from a sample of up to 5,000 records). A cluster with few records in the sample (under about records/5,000) can have none |
+| `types` | object | yes | Record type → count, the 5 most common |
+| `exemplars` | `{ publisher, repo, id, type, label, score }[]` | yes | The 3 records nearest the centre. `label` is the payload's `name`, `title` or `label`, else its first value; `score` the cosine |
+| `centroid` | string | in `/centroids.json` | The centre, base64 of 256 int8s (×127, unit length): the vector space of the index's EmbeddingGemma-300m vectors, truncated to 256 dims |
 
 ### Row
 

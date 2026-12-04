@@ -39,7 +39,7 @@ test("tools and call: a linked index's tools, used from the repos index, forward
 
     const listed = await tool("tools", { publisher: P, repo: "music" });
     expect(listed.via).toEqual({ publisher: P, repo: "music", endpoint: "https://music.example/mcp" });
-    expect(listed.tools.map((t) => t.name)).toEqual(["search", "repos", "get", "big", "boom"]);
+    expect(listed.tools.map((t) => t.name)).toEqual(["search", "gist", "repos", "get", "big", "boom"]);
     expect(listed.tools[0]).toEqual({ name: "search", description: "tracks by mood", inputSchema: app.tools[0].inputSchema });
 
     sent.length = 0;

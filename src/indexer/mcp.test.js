@@ -25,7 +25,7 @@ test("the Worker's MCP: base tools on any index, and an app's tools added or rep
     const tool = async (c, name, args) => { const r = await call(c, "tools/call", { name, arguments: args }); if (r.isError) throw new Error(r.content[0].text); return JSON.parse(r.content[0].text); };
 
     expect((await call(ctx, "initialize", {})).serverInfo.name).toBe("notes");
-    expect((await call(ctx, "tools/list")).tools.map((t) => t.name)).toEqual(["search", "repos", "get"]);
+    expect((await call(ctx, "tools/list")).tools.map((t) => t.name)).toEqual(["search", "gist", "repos", "get"]);
     expect((await call(ctx, "tools/list")).tools[0].run).toBeUndefined();
     expect(await mcpCall(ctx, { jsonrpc: "2.0", method: "notifications/initialized" })).toBeNull();
 
@@ -51,7 +51,7 @@ test("the Worker's MCP: base tools on any index, and an app's tools added or rep
         { name: "whoami", description: "x", inputSchema: { type: "object" }, run: (_, c) => ({ auth: c.auth }) },
         { ...BASE.get, run: async (a, c) => ({ ...await BASE.get.run(a, c), extra: true }) },
     ] };
-    expect((await call(app, "tools/list")).tools.map((t) => t.name)).toEqual(["search", "repos", "get", "whoami"]);
+    expect((await call(app, "tools/list")).tools.map((t) => t.name)).toEqual(["search", "gist", "repos", "get", "whoami"]);
     expect(await tool(app, "whoami", {})).toEqual({ auth: "tok" });
     expect(await tool(app, "get", { publisher: alice.getAddress(), repo: "notes", id: "t" })).toMatchObject({ id: "t", extra: true });
 });
@@ -78,9 +78,9 @@ test("get inlines JSON files; publish is listed where the app publishes; types d
     const sent = [];
     const on = { ...ctx, types: { game: "an HTML page", asset: "a file" }, connect: "https://connect", publish: async (token, body) => (sent.push({ token, body }), { id: body.record.id }) };
     const tools = (await call(on, "tools/list")).tools;
-    expect(tools.map((t) => t.name)).toEqual(["search", "repos", "get", "publish"]);
+    expect(tools.map((t) => t.name)).toEqual(["search", "gist", "repos", "get", "publish"]);
     expect(tools[0].inputSchema.properties.type.enum).toEqual(["game", "asset"]);
-    expect(tools[3].inputSchema.properties.record.properties.type.enum).toEqual(["game", "asset"]);
+    expect(tools[4].inputSchema.properties.record.properties.type.enum).toEqual(["game", "asset"]);
     expect(BASE.search.inputSchema.properties.type.enum).toBeUndefined(); // the base tools aren't changed
     await expect(tool(on, "publish", { record: { id: "x", type: "game" } })).rejects.toThrow(/https:\/\/connect/);
     expect(await tool({ ...on, auth: "tok" }, "publish", { record: { id: "x", type: "game" } })).toEqual({ id: "x" });
