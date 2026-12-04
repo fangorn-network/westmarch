@@ -67,6 +67,25 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
 
+  /centroids.json:
+    get:
+      tags: [index]
+      operationId: getCentroids
+      summary: "The gist: records clustered by meaning"
+      description: Remade by the cron when the root moved and every served record has a vector, at most every 10 minutes. Always free, whatever x402 routes are configured.
+      security: []
+      responses:
+        "200":
+          description: The clusters, biggest first
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Gist" }
+        "404":
+          description: No gist yet (not indexed, still embedding), or a repos index
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
   /search:
     get:
       tags: [index]
@@ -346,6 +365,42 @@ components:
             type: object
             required: [publisher, repo, id, cid, reason]
             properties: { publisher: { $ref: "#/components/schemas/Address" }, repo: { type: string }, id: { type: string }, cid: { type: string }, reason: { type: string } }
+
+    Gist:
+      type: object
+      required: [root, computed, records, k, clusters]
+      properties:
+        root: { type: string }
+        computed: { type: string, format: date-time }
+        records: { type: integer, description: Every served record with a vector }
+        k: { type: integer, description: "Clusters: sqrt(records/2), 1 to 24" }
+        clusters:
+          type: array
+          items: { $ref: "#/components/schemas/Cluster" }
+
+    Cluster:
+      type: object
+      required: [id, size, share, cohesion, terms, types, exemplars]
+      properties:
+        id: { type: integer }
+        size: { type: integer }
+        share: { type: number }
+        cohesion: { type: number, description: Mean cosine of its records to the centre }
+        terms: { type: array, items: { type: string }, description: Up to 8 words that set it apart }
+        types: { type: object, additionalProperties: { type: integer } }
+        exemplars:
+          type: array
+          items:
+            type: object
+            required: [publisher, repo, id, label, score]
+            properties:
+              publisher: { type: string }
+              repo: { type: string }
+              id: { type: string }
+              type: { type: string, nullable: true }
+              label: { type: string }
+              score: { type: number }
+        centroid: { type: string, description: "Base64 of 256 int8s (x127, unit length); omitted by the MCP tool" }
 
     Row:
       description: A record as indexed

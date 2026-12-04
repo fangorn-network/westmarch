@@ -11,13 +11,16 @@
 //   GET /view.json       the view: every record, the stitch, the gateway
 //                        With CONFIG.publishView, each new root's view also goes to Fangorn (storage, and a `view`
 //                        record in that repo), so a static page hosted anywhere finds it on chain.
+//   GET /centroids.json  the gist: records clustered by meaning, each cluster's size, terms, types and nearest records
+//                        (src/search/centroids.js), remade by the cron when the root moved, at most every CENTROIDS_EVERY.
+//                        Always free, as is the MCP tool `gist`: a preview of what the app holds, whatever CONFIG.x402 prices.
 //   GET /search?q=&k=&type=  records by meaning: the query embedded here, by the same model as the rows
 //   GET /records/<publisher>/<repo>/<id>  one record, live; GET /file/<publisher>/<repo>/<id>  its file (src/indexer/reads.js):
 //                        a private app's opened and decrypted, anyone else's a redirect to the gateway
 //   GET /repos?q=&publisher=&k=  with CONFIG.index "repos": { stitch, repos }, by meaning, or newest change first
 //   POST /publish        { repo?, record, file?, pin? } into the bearer's own repo, on their fangorn.network grant; the app pays the
 //                        gas, up to CONFIG.publishPerDay a day (unset: off). See src/indexer/publisher.js.
-//   POST /mcp            search, repos, get, publish, and the app's tools (streamable HTTP, stateless): add the URL to a client.
+//   POST /mcp            search, gist, repos, get, publish, and the app's tools (streamable HTTP, stateless): add the URL to a client.
 //                        A bearer token reaches the tools as ctx.auth.
 //   anything else        ASSETS (a static site), when bound
 //
@@ -37,6 +40,7 @@ import { DOCUMENT, QUERY, matryoshka } from "../embed/gemma.js";
 import { patternsOf, reposOf, stitcher } from "../core/stitcher.js";
 import { d1Index, CHANGES_PER_RUN } from "../search/d1.js";
 import { d1Repos } from "../search/repos.js";
+import { savedGist } from "../search/centroids.js";
 import { publishView } from "../core/view.js";
 import { mcpCall, BASE, REPOS_INSTRUCTIONS } from "./mcp.js";
 import { serveRead } from "./reads.js";
@@ -65,6 +69,9 @@ const FOLD_PER_RUN = 2_000_000;
 // it can't be checked against the contract's log root, and a load-balanced RPC's log backend can lag the one that
 // answered the clock, leaving out the newest entries. 30 blocks: a minute on Base Sepolia, one cron interval.
 const GATE_MARGIN = 30n;
+// The most often the gist is remade: each time reads every vector and runs k-means (~1 s of CPU at 30k records), so a
+// repo that's published to every minute pays that once every 10 minutes, not every minute.
+const CENTROIDS_EVERY = 10 * 60_000;
 // ponytail: no daily cap; rows are embedded once, so only a flood of publishes could run past Workers AI's free
 // allowance (~30k rows a day). Count rows per UTC day in meta when that's a risk.
 
@@ -97,7 +104,7 @@ export function manifest(config, { origin, gateway, name, paywall, fangorn = FAN
  * One cron run. `fangorn`, `step` (most blocks to fold) and `perRun` (most record changes to apply) are for tests; the
  * Worker passes none. An update with more than `perRun` changes is split over several runs (see `cursor` in src/search/d1.js).
  */
-export async function update(env, log = console.log, { fangorn = fangornOf(env), step = FOLD_PER_RUN, perRun = CHANGES_PER_RUN } = {}) {
+export async function update(env, log = console.log, { fangorn = fangornOf(env), step = FOLD_PER_RUN, perRun = CHANGES_PER_RUN, now = Date.now } = {}) {
     const config = env.CONFIG, gate = await gatesOf(config), index = indexOf(env, fangorn, gate, perRun);
     const registry = fangorn.getRegistry(), head = await registry.clock();
     // Where the gate starts: after the block the saved stitch is folded up to (saved in the same batch as its records),
@@ -137,10 +144,21 @@ export async function update(env, log = console.log, { fangorn = fangornOf(env),
     }
     const packed = await index.packVectors?.();
     if (packed) log(`vectors packed ${packed}`);
+    // The gist, once this version's served records all have vectors (and no update is split over runs). Checked after
+    // this run's embedding, so a repo that gets a record or two every run still gets one.
+    const at = await index.getMeta("stitch"), version = at && `${at.root}:${(await index.getMeta("verdicts")) ?? ""}`;
+    if (index.gist && version && !(await index.getMeta("cursor"))) {
+        const was = await index.getMeta("centroids");
+        if (was?.version !== version && !(now() - (was?.computed ?? 0) < CENTROIDS_EVERY) && !(await index.unembedded())) {
+            const gist = await index.gist({ seed: at.root });
+            await index.setMeta("centroids", { version, root: at.root, computed: now(), ...gist });
+            log(`gist ${gist.k} clusters over ${gist.records} records`);
+        }
+    }
     // The view to Fangorn, once per root (and per batch of verdicts): `published` moves only when it landed, so a
     // failed run retries.
     // ponytail: a backfill under a new checker publishes once a run until it's through; skip while records are unchecked if that gas matters
-    const s = await index.getMeta("stitch"), version = s && `${s.root}:${(await index.getMeta("verdicts")) ?? ""}`;
+    const s = at;
     if (config.publishView && !config.private && s && version !== await index.getMeta("published")) {
         const view = { root: s.root, stitch: s.stitch, gateway: networkOf(env).ipfsGateway, records: await index.rows(), ...(gate && { refused: await index.refused() }) };
         log(`view published: ${await publishView(fangorn, config.publishView, view)}`);
@@ -160,12 +178,15 @@ export function indexer({ name, instructions, tools = [] } = {}) {
         async fetch(req, env) {
             if (env.CONFIG.private) { const denied = await gatePrivate(req, env, fangornUrl(env)); if (denied) return denied; }
             const paywall = paywallFor(env, x402Network(env)), url = new URL(req.url);
-            if (!paywall || req.method === "OPTIONS") return worker.serve(req, env, { paywall });
+            // The gist is a free preview: never charged, whatever a route pattern (GET /*, POST /mcp) would match.
+            if (!paywall || req.method === "OPTIONS" || url.pathname === "/centroids.json") return worker.serve(req, env, { paywall });
             if (url.pathname !== "/mcp" || req.method !== "POST") return paywall.charge(req, () => worker.serve(req, env, { paywall }));
             // MCP: one JSON-RPC message, priced by the tool it calls (/mcp/<tool>), else as /mcp.
             let msg;
             try { msg = await req.json(); } catch { return json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "not JSON" } }, 400); }
             const tool = msg?.method === "tools/call" && typeof msg.params?.name === "string" ? msg.params.name : null;
+            // The base gist tool too (not an app's own tool of that name: that's priced as the app says).
+            if (tool === "gist" && !tools.some((t) => t.name === "gist")) return worker.serve(req, env, { paywall, msg });
             const paths = tool ? [`/mcp/${tool}`, "/mcp"] : ["/mcp"];
             return paywall.charge(req, () => worker.serve(req, env, { paywall, msg }), { paths, body: msg });
         },
@@ -194,6 +215,10 @@ export function indexer({ name, instructions, tools = [] } = {}) {
                 res.headers.set("cache-control", "public, s-maxage=31536000, max-age=0");
                 await edge?.put(key, res.clone()); // none inside a Durable Object (src/pool/index.js)
                 return res;
+            }
+            if (url.pathname === "/centroids.json") {
+                const c = await savedGist(index);
+                return c ? json(c) : json({ error: "no gist yet: it's made once every record has a vector, within a few minutes of indexing" }, 404);
             }
             if (url.pathname === "/mcp") {
                 if (req.method === "OPTIONS") return new Response(null, { headers: CORS });

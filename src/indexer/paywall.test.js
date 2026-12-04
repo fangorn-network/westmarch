@@ -4,6 +4,8 @@ import { ExactEvmScheme } from "@x402/evm/exact/client";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { paywallOf, routesOf, NO_CHARGE } from "./paywall.js";
 import { indexer } from "./index.js";
+import { SCHEMA } from "../search/d1.js";
+import { d1Shim } from "../testing/fakes.js";
 
 const NET = "eip155:84532", PAY_TO = "0x000000000000000000000000000000000000dEaD";
 const SUPPORTED = { kinds: [{ x402Version: 2, scheme: "exact", network: NET }], extensions: [], signers: {} };
@@ -125,4 +127,33 @@ test("the Worker: MCP priced per tool, discovery free, prices in /api.json", asy
     expect((await fail.paid.json()).result.isError).toBe(true);
     expect(facilitator.verified).toHaveLength(2);
     expect(facilitator.settled).toHaveLength(1);
+});
+
+test("the Worker: the gist is a free preview, whatever the routes price; an app's own gist tool is priced as it says", async () => {
+    const facilitator = fakeFacilitator();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+        const path = new URL(String(url)).pathname, body = init?.body ? JSON.parse(init.body) : null;
+        return Response.json(path.endsWith("/supported") ? SUPPORTED : path.endsWith("/verify") ? await facilitator.verify(body.paymentPayload, body.paymentRequirements) : await facilitator.settle(body.paymentPayload, body.paymentRequirements));
+    });
+    const DB = await d1Shim();
+    await DB.exec(SCHEMA);
+    const gist = { root: "0xr", computed: 0, version: "0xr:", records: 2, k: 1, clusters: [{ id: 0, size: 2, terms: ["oak"], exemplars: [], centroid: "AA==" }] };
+    await DB.prepare("INSERT INTO meta (k, v) VALUES ('centroids', ?)").bind(JSON.stringify(gist)).run();
+    // Every message and every GET priced: the gist still isn't.
+    const env = { INDEXER_KEY: generatePrivateKey(), DB, CONFIG: { name: "t", repos: ["notes"], network: "baseSepolia", x402: { payTo: PAY_TO, facilitator: "https://fac.test", routes: { "POST /mcp": "$0.01", "GET /*": "$0.10", "GET /centroids.json": "$1" } } } };
+    const rpc = (worker, method, params, h = {}) => worker.fetch(new Request("https://app.test/mcp", { method: "POST", headers: { "content-type": "application/json", ...h }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) }), env);
+    const worker = indexer();
+
+    const http = await worker.fetch(new Request("https://app.test/centroids.json"), env);
+    expect(http.status).toBe(200);
+    expect((await http.json()).clusters[0].terms).toEqual(["oak"]);
+    const tool = await rpc(worker, "tools/call", { name: "gist", arguments: {} });
+    expect(tool.status).toBe(200);
+    expect(JSON.parse((await tool.json()).result.content[0].text).clusters[0]).not.toHaveProperty("centroid");
+    expect((await worker.fetch(new Request("https://app.test/view.json"), env)).status).toBe(402); // the rest still priced
+    expect((await rpc(worker, "tools/call", { name: "search", arguments: { query: "x" } })).status).toBe(402);
+    expect(facilitator.settled).toHaveLength(0);
+
+    const own = indexer({ tools: [{ name: "gist", description: "", inputSchema: { type: "object" }, run: () => ({ mine: true }) }] });
+    expect((await rpc(own, "tools/call", { name: "gist", arguments: {} })).status).toBe(402);
 });

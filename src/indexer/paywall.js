@@ -7,7 +7,7 @@
 //               "POST /mcp/search": { price: "$0.01", description: "one search" },
 //               "GET /view.json": { price: "$0.10", payTo: "0x…" } } }
 //
-// A route not listed stays free. An MCP tools/call is priced as `/mcp/<tool>` first, then `/mcp`: so "POST /mcp/get"
+// A route not listed stays free, and so does the gist (GET /centroids.json and the MCP tool gist: a free preview, src/indexer/index.js). An MCP tools/call is priced as `/mcp/<tool>` first, then `/mcp`: so "POST /mcp/get"
 // charges for calls to get only, "POST /mcp/*" for any tool call (initialize and tools/list stay free), and "POST /mcp"
 // for every message. A paid request is verified before the handler runs and settled only after it answered without
 // error: a 4xx/5xx, or a response marked NO_CHARGE (an MCP tool that failed), is never settled.
