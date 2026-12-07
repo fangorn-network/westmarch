@@ -55,7 +55,6 @@ export function configOf(name, input) {
     }
     if (input.private != null && typeof input.private !== "boolean") throw new Error("config: private is true or false");
     if (input.private && input.publishView) throw new Error("config: a private app doesn't publish a view (it would be decrypted)");
-    if (input.private && input.x402) throw new Error("config: a private app can't sell its reads yet (private with x402)");
     return { ...input, name: input.name ?? name, network: net };
 }
 
@@ -130,13 +129,15 @@ export const sealerOf = (config, master, app, storage, network, { onFailure } = 
 /**
  * The env src/indexer/index.js runs one app with: the pool's AI, the app's CONFIG, DB and INDEXER_KEY, EMBED_CACHE
  * (`({ model, prompt }) → cache`, src/pool/embeds.js) when the pool has one and the app isn't private, SEALER
- * (src/core/seal.js) and OWNER (its one reader) when it is, and APP, its name in the pool (a private app's audience).
+ * (src/core/seal.js) and OWNER (its one reader) when it is, APP, its name in the pool (a private app's audience), and
+ * the pool's CHECKPOINT (where a new app's index starts, src/core/checkpoint.js).
  */
 export const appEnv = (env, { name, config, db, key, embedCache, sealer, owner }) => ({
     AI: env.AI, CONFIG: config, DB: db, INDEXER_KEY: key, ...(name && { APP: name }), ...(sealer && { SEALER: sealer, OWNER: owner }),
     // A private app's texts stay out of the shared embedding cache: a vector says something about its text.
     ...(embedCache && !config.private && { EMBED_CACHE: embedCache }),
     ...(env.FANGORN_URL && { FANGORN_URL: env.FANGORN_URL }), ...(env.DEPLOYMENT && { DEPLOYMENT: env.DEPLOYMENT }),
+    ...(env.CHECKPOINT && { CHECKPOINT: env.CHECKPOINT }),
 });
 
 /**

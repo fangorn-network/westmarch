@@ -40,38 +40,46 @@ export const batchSignerFor = (token, base = FANGORN) => async (typed) =>
         : (await call(base, token, "/api/sign", { messages: typed.map((t) => wire(t.message)) })).signatures;
 
 /**
- * A commit of `records` on top of `owner`'s head of `repo`, ready to sign: { update, typedData, recordCids }.
+ * A commit on top of `owner`'s head of `repo`, ready to sign: { update, typedData, recordCids, deleted }. It puts
+ * `records`, deletes the ids in `deletes` that the repo holds, and with `replace` drops everything else it held.
  * Built the way the SDK's own reset builds one; settleable checks it's the next head.
  */
-export async function prepare({ fangorn, owner, domain }, repo, records) {
+export async function prepare({ fangorn, owner, domain }, repo, records, { deletes = [], replace = false } = {}) {
     const base = await fangorn.engine.resolveHeadCommit(owner, repo);
-    const { commitCid, recordCids } = await fangorn.engine.createCommit({ repo, base, records });
+    let deleted = [];
+    if (deletes.length || replace) {
+        const had = base ? (await fangorn.engine.stateAt(base)).state : new Map(), put = new Set(records.map((r) => r.id));
+        deleted = (replace ? [...had.keys()] : deletes).filter((id) => had.has(id) && !put.has(id));
+        if (!records.length && !deleted.length) throw Object.assign(new Error(replace ? `${repo} holds no records` : `${repo} holds none of those records`), { status: 404 });
+    }
+    const { commitCid, recordCids } = await fangorn.engine.createCommit({ repo, base, records, deletes: deleted, replace });
     const update = await fangorn.engine.settleable(owner, repo, commitCid);
     const config = fangorn.getConfig();
     const typedData = {
         domain: domain ?? dataDomain(config.chain.id, config.dataRegistryContractAddress),
         types: UPDATE_TYPES, primaryType: "Update", message: updateMessage(owner, update),
     };
-    return { repo, records, update, typedData, recordCids };
+    return { repo, records, update, typedData, recordCids, deleted };
 }
 
 /**
- * Commits ([{ repo, records }]) into `owner`'s repos: prepared by `fangorn` (the app), signed by
+ * Commits ([{ repo, records, deletes?, replace? }]) into `owner`'s repos: prepared by `fangorn` (the app), signed by
  * `signAll([typedData]) → [0x…]` (the owner's wallet, in one call), checked, relayed in one transaction, read back.
- * → [{ repo, cids: { id: cid }, txHash }]
+ * → [{ repo, cids: { id: cid }, txHash, deleted? }]
  */
 export async function publishAllAs({ fangorn, owner, signAll, domain, relay = relayAll }, commits) {
-    const prepared = await Promise.all(commits.map((c) => prepare({ fangorn, owner, domain }, c.repo, c.records)));
+    const prepared = await Promise.all(commits.map((c) => prepare({ fangorn, owner, domain }, c.repo, c.records, { deletes: c.deletes, replace: c.replace })));
     const signatures = await signAll(prepared.map((p) => p.typedData));
     for (const [i, p] of prepared.entries())
         if ((await recoverTypedDataAddress({ ...p.typedData, signature: signatures[i] })).toLowerCase() !== owner.toLowerCase())
             throw new Error("that signature isn't your wallet's: connect the app again at fangorn.network");
     const txHash = await relay(fangorn, prepared.map((p, i) => ({ publisher: owner, update: p.update, signature: signatures[i] })));
     for (const p of prepared) {
-        const last = p.records.at(-1), landed = await fangorn.engine.readRecord(owner, p.repo, last.id).catch(() => null);
-        if (landed?.cid !== p.recordCids[last.id]) throw new Error(`${p.repo}/${last.id}: tx ${txHash} didn't land; the head doesn't hold it. Publish again.`);
+        // The head holds the last record put, or (a commit of deletes only) no longer holds the last one deleted.
+        const last = p.records.at(-1), id = last?.id ?? p.deleted.at(-1), landed = await fangorn.engine.readRecord(owner, p.repo, id).catch(() => null);
+        if (last ? landed?.cid !== p.recordCids[id] : landed) throw new Error(`${p.repo}/${id}: tx ${txHash} didn't land; the head ${last ? "doesn't hold" : "still holds"} it. Publish again.`);
     }
-    return prepared.map((p) => ({ repo: p.repo, cids: Object.fromEntries(p.records.map((r) => [r.id, p.recordCids[r.id]])), txHash }));
+    return prepared.map((p) => ({ repo: p.repo, cids: Object.fromEntries(p.records.map((r) => [r.id, p.recordCids[r.id]])), txHash, ...(p.deleted.length && { deleted: p.deleted }) }));
 }
 
 /**
@@ -138,6 +146,9 @@ async function pinned(fangorn, payload, pin, { owner, repo }) {
  *   { repo?, record, file?, pin? }              one record (with a file, uploaded as payload.src)
  *   { repo?, records: [...], pin? }             many records, one commit
  *   { commits: [{ repo, records, pin? }, ...] } many repos, one transaction (each repo its own commit)
+ * Deleting is a commit too: `deletes: [id, …]` takes those records out of the repo, and `replace: true` everything the
+ * commit doesn't put (alone, it empties the repo). Either goes beside `records`, or in their place, in the second and
+ * third shapes. A delete takes a record out of the repo's state and every index; its past commits stay on IPFS.
  * Off unless `config.publishPerDay` is set: the app pays the gas, so that many commits per UTC day, across everyone,
  * is what its plan allows. `meta` ({ get, set }) keeps the count, `published:<day>`, which is also the app's usage to
  * bill. `pin` names payload keys whose references are pinned. See docs/API.md.
@@ -152,15 +163,20 @@ export async function publish({ fangorn, config, meta, check, base = FANGORN, do
     if (!config.publishPerDay) throw fail(404, "this app doesn't publish");
     const many = Array.isArray(body.commits);
     if (many && (body.record || body.records || body.file)) throw fail(400, "send commits, or record(s), not both");
-    const commits = many ? body.commits : [{ repo: body.repo, records: body.records ?? (body.record ? [body.record] : null), pin: body.pin }];
+    const removes = (c) => (Array.isArray(c?.deletes) && c.deletes.length > 0) || c?.replace === true;
+    const commits = many ? body.commits.map((c) => ({ ...c, records: c?.records ?? (removes(c) ? [] : null) }))
+        : [{ repo: body.repo, records: body.records ?? (body.record ? [body.record] : removes(body) ? [] : null), pin: body.pin, deletes: body.deletes, replace: body.replace }];
     if (!commits.length || commits.length > MAX_COMMITS) throw fail(400, `commits: 1 to ${MAX_COMMITS}`);
     const file = body.file;
-    if (file !== undefined && (many || body.records)) throw fail(400, "a file goes with one record");
+    if (file !== undefined && (many || body.records || !body.record)) throw fail(400, "a file goes with one record");
     for (const c of commits) {
         c.repo ??= names?.length === 1 && !names[0].endsWith("*") ? names[0] : undefined;
         if (typeof c.repo !== "string" || (names && !repoMatches(names, c.repo)))
             throw fail(404, c.repo ? `this app doesn't publish to "${c.repo}"` : `name the repo: one of ${names?.join(", ") ?? "the app's"}`);
-        if (!Array.isArray(c.records) || !c.records.length || c.records.length > MAX_RECORDS) throw fail(400, `the body is { repo, record: { id, type, payload }, file?, pin? }, records: 1 to ${MAX_RECORDS}`);
+        c.deletes ??= [];
+        if (!Array.isArray(c.deletes) || c.deletes.length > MAX_RECORDS || !c.deletes.every((id) => typeof id === "string" && id)) throw fail(400, `deletes is a list of record ids, up to ${MAX_RECORDS}`);
+        if (c.replace != null && typeof c.replace !== "boolean") throw fail(400, "replace is true or false");
+        if (!Array.isArray(c.records) || (!c.records.length && !removes(c)) || c.records.length > MAX_RECORDS) throw fail(400, `the body is { repo, record: { id, type, payload }, file?, pin? }, records: 1 to ${MAX_RECORDS}`);
         for (const r of c.records) {
             if (typeof r?.id !== "string" || typeof r?.type !== "string" || !r.id || !r.type) throw fail(400, "the body is { repo, record: { id, type, payload }, file?, pin? }");
             if (config.types && !Object.hasOwn(config.types, r.type)) throw fail(400, `type is one of ${Object.keys(config.types).join(", ")}`);
@@ -195,13 +211,14 @@ export async function publish({ fangorn, config, meta, check, base = FANGORN, do
         const reason = await check(r, { publisher, repo: c.repo, file: bytes ?? undefined });
         if (reason) throw fail(422, many || c.records.length > 1 ? `${c.repo}/${r.id}: ${reason}` : reason);
     }
-    const landing = !sealer ? commits : await Promise.all(commits.map(async ({ repo, records }) =>
-        ({ repo, records: await Promise.all(records.map(async (r) => ({ ...r, payload: await sealer.seal(publisher, repo, r.id, r.payload) }))) })));
-    const out = await publishAllAs({ fangorn, owner, signAll: batchSignerFor(token, base), domain, relay }, landing.map(({ repo, records }) => ({ repo, records })));
+    const landing = !sealer ? commits : await Promise.all(commits.map(async (c) =>
+        ({ ...c, records: await Promise.all(c.records.map(async (r) => ({ ...r, payload: await sealer.seal(publisher, c.repo, r.id, r.payload) }))) })));
+    const out = await publishAllAs({ fangorn, owner, signAll: batchSignerFor(token, base), domain, relay },
+        landing.map(({ repo, records, deletes, replace }) => ({ repo, records, deletes, replace: replace === true })));
     await meta.set(day, used + commits.length);
-    if (!many && !body.records) {
+    if (!many && body.record && !body.records) {
         const r = commits[0].records[0];
-        return { publisher, repo: out[0].repo, id: r.id, type: r.type, cid: out[0].cids[r.id], txHash: out[0].txHash, ...(bytes && { src: r.payload.src }) };
+        return { publisher, repo: out[0].repo, id: r.id, type: r.type, cid: out[0].cids[r.id], txHash: out[0].txHash, ...(bytes && { src: r.payload.src }), ...(out[0].deleted && { deleted: out[0].deleted }) };
     }
     return many ? { publisher, txHash: out[0].txHash, commits: out } : { publisher, ...out[0] };
 }

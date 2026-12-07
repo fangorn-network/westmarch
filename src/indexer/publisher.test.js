@@ -170,6 +170,42 @@ test("POST /publish: many records in one commit, and commits to many repos (by p
     } finally { restore(); }
 });
 
+test("POST /publish deletes: ids out of the repo, replace empties it, and nothing to delete is a 404", async () => {
+    const net = memoryNetwork(), app = await net.client(), alice = privateKeyToAccount(generatePrivateKey());
+    const meta = new Map(), restore = fakeFangornNetwork(alice, ["notes", "other"]);
+    const on = { fangorn: app, config: { repos: ["notes", "other"], publishPerDay: 20 }, meta: { get: async (k) => meta.get(k), set: async (k, v) => meta.set(k, v) }, base: "https://f", domain: MEM_DOMAIN, relay: relayEach };
+    const status = (p) => p.then(() => 200, (e) => e.status);
+    const has = async (repo, id) => Boolean(await app.engine.readRecord(alice.address, repo, id).catch(() => null));
+    const note = (id) => ({ id, type: "note", payload: { id } });
+    try {
+        await publish(on, "fgn_alice", { repo: "notes", records: [note("a"), note("b"), note("c"), note("d")] });
+
+        // ids that are there go; one that isn't is left out of the answer
+        const gone = await publish(on, "fgn_alice", { repo: "notes", deletes: ["a", "nope"] });
+        expect(gone).toMatchObject({ repo: "notes", deleted: ["a"], cids: {} });
+        expect([await has("notes", "a"), await has("notes", "b")]).toEqual([false, true]);
+
+        // beside records, in one commit; and beside one record
+        const both = await publish(on, "fgn_alice", { repo: "notes", records: [note("e")], deletes: ["b"] });
+        expect(both.deleted).toEqual(["b"]);
+        expect([await has("notes", "b"), await has("notes", "e")]).toEqual([false, true]);
+        expect((await publish(on, "fgn_alice", { repo: "notes", record: note("f"), deletes: ["c"] })).deleted).toEqual(["c"]);
+
+        // replace: everything the commit doesn't put
+        await publish(on, "fgn_alice", { repo: "other", records: [note("x"), note("y")] });
+        const emptied = await publish(on, "fgn_alice", { commits: [{ repo: "other", replace: true }, { repo: "notes", deletes: ["d"] }] });
+        expect(emptied.commits.map((c) => c.deleted)).toEqual([["x", "y"], ["d"]]);
+        expect([await has("other", "x"), await has("other", "y"), await has("notes", "d"), await has("notes", "e")]).toEqual([false, false, false, true]);
+
+        expect(await status(publish(on, "fgn_alice", { repo: "notes", deletes: ["nope"] }))).toBe(404);   // none of those
+        expect(await status(publish(on, "fgn_alice", { repo: "other", replace: true }))).toBe(404);       // already empty
+        expect(await status(publish(on, "fgn_alice", { repo: "notes", deletes: "a" }))).toBe(400);
+        expect(await status(publish(on, "fgn_alice", { repo: "notes", deletes: [] }))).toBe(400);
+        expect(await status(publish(on, "fgn_alice", { repo: "notes", replace: "yes", records: [note("z")] }))).toBe(400);
+        expect(await status(publish(on, "fgn_alice", { repo: "notes", deletes: ["e"], file: { json: {} } }))).toBe(400);
+    } finally { restore(); }
+});
+
 test("POST /publish in a private app: the check sees the record as sent, the chain and storage only ciphertext", async () => {
     const net = memoryNetwork(), app = await net.client(), alice = privateKeyToAccount(generatePrivateKey());
     const meta = new Map(), restore = fakeFangornNetwork(alice, ["me"]), seen = [];

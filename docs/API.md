@@ -186,6 +186,12 @@ The body takes one of three shapes:
 | `{ repo?, records: [...], pin? }` | Up to 500 records, one commit | `{ publisher, repo, cids: { <id>: <cid> }, txHash }` |
 | `{ commits: [{ repo, records, pin? }, ...] }` | Up to 50 repos, one commit each, all in **one transaction** (through Multicall3), all or none | `{ publisher, txHash, commits: [{ repo, cids, txHash }] }` |
 
+**Deleting** is a commit too. `deletes: [id, …]` takes those records out of the repo; `replace: true` takes out everything
+the commit doesn't put (alone, it empties the repo). Either goes beside `records` or in their place, in the second and
+third shapes (per commit in `commits`), and the result's commit carries `deleted: [id, …]`: the ids the repo held. A
+commit that would delete nothing is a 404. A delete takes a record out of the repo's state and out of every index;
+earlier commits stay on IPFS and the chain.
+
 A repo in the app's config may be a prefix: any name ending in `*`. For example, with `lb-*` the app publishes to any repo starting with `lb-`, and a grant for `lb-*` covers them all. The prefix is the app's choice; `lb-` is only an example. That's for apps that make repos as they go, one per stream or per user. Each commit counts once against `Config.publishPerDay`, and each signs once against the grant's daily cap.
 
 **Security:** grant

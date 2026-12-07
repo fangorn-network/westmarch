@@ -33,7 +33,9 @@
 // MASTER_KEY (32 bytes, hex: seals each app's gas key), CF_API_TOKEN (optional: hostnames), FUNDER_KEY and
 // FUNDER_KEY_BASE (optional: gas). Vars POOL_ZONE, POOL_SERVICE, CF_ACCOUNT_ID, and optionally FANGORN_URL (the fangorn.network apps call for grants and
 // signatures; default production), DEPLOYMENT (JSON: another deployment of the network, e.g. a local sandbox chain;
-// src/indexer/index.js deployedNetwork), BUILD_COMMIT and ENVIRONMENT (reported by /_pool/health), APPS_PER_OWNER (3),
+// src/indexer/index.js deployedNetwork), CHECKPOINT (a registry's /repos URL on the same network, e.g.
+// https://registry-sepolia.fangorn.network/repos: a new app's index starts from its stitch, src/core/checkpoint.js; set
+// it, or new apps need an RPC that serves the whole update log), BUILD_COMMIT and ENVIRONMENT (reported by /_pool/health), APPS_PER_OWNER (3),
 // GAS_MIN, GAS_TOPUP (ether) and GAS_EVERY (ms). See deploy/pool.wrangler.example.json.
 //
 // Only handlers and classes may be exported here (the runtime reads every export as an entrypoint): helpers live in

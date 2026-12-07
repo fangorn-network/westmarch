@@ -31,6 +31,8 @@ Store $w_{p,r} = \mathsf{Enc}_{\mathit{mk}}(k_{p,r})$ together with $(\chi, \rho
 
 **Read**$(\mathit{tok}, q)$: serve only if $\mathit{tok}$ resolves to $(\mathit{addr}, \textsf{global}, S)$ with $\mathit{addr} = o$ and $\texttt{me} \in S$. App grants are refused, even $o$'s, because another app could replay them. Otherwise $\bot$.
 
+**Paid read**: when $A$ has prices (`x402`), anyone else's request to a priced route is served, opened, once its x402 payment to $o$ verifies, and settled only if it answered. Routes without a price (the gist too) stay $\bot$; MCP `initialize` and `tools/list` are open. $o$ reads free.
+
 **Remove / takeover**: removing $A$ keeps $\{w_{p,r}\}$ and $o$. If a new owner $o' \ne o$ takes the name, every $w_{p,r}$ is deleted.
 
 ## What is public

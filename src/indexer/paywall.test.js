@@ -157,3 +157,45 @@ test("the Worker: the gist is a free preview, whatever the routes price; an app'
     const own = indexer({ tools: [{ name: "gist", description: "", inputSchema: { type: "object" }, run: () => ({ mine: true }) }] });
     expect((await rpc(own, "tools/call", { name: "gist", arguments: {} })).status).toBe(402);
 });
+
+test("a private app with prices: its owner reads free, anyone else only what they pay for", async () => {
+    const facilitator = fakeFacilitator(), OWNER = "0x00000000000000000000000000000000000000a1";
+    // fangorn.network's /api/grant (the owner's token only), and the facilitator.
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+        const path = new URL(String(url)).pathname, body = init?.body ? JSON.parse(init.body) : null;
+        if (path === "/api/grant") return new Headers(init.headers).get("authorization") === "Bearer fgn_owner"
+            ? Response.json({ kind: "global", address: OWNER, scopes: ["me"] }) : Response.json({ error: "no such grant" }, { status: 401 });
+        return Response.json(path.endsWith("/supported") ? SUPPORTED
+            : path.endsWith("/verify") ? await facilitator.verify(body.paymentPayload, body.paymentRequirements)
+            : await facilitator.settle(body.paymentPayload, body.paymentRequirements));
+    });
+    const env = { INDEXER_KEY: generatePrivateKey(), OWNER, APP: "shop", FANGORN_URL: "https://fangorn.test",
+        CONFIG: { name: "t", repos: ["notes"], network: "baseSepolia", private: true, x402: { payTo: PAY_TO, facilitator: "https://fac.test", routes: { "POST /mcp/search": "$0.01" } } } };
+    const worker = indexer({ tools: [{ name: "search", description: "", inputSchema: { type: "object" }, run: (a) => ({ found: a.query }) },
+        { name: "echo", description: "", inputSchema: { type: "object" }, run: (a) => a }] });
+    const rpc = (method, params, h = {}) => worker.fetch(new Request("https://app.test/mcp", { method: "POST", headers: { "content-type": "application/json", ...h }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) }), env);
+    const search = { name: "search", arguments: { query: "chairs" } }, mine = { authorization: "Bearer fgn_owner" };
+
+    // The owner: free, priced or not.
+    const own = await rpc("tools/call", search, mine);
+    expect(JSON.parse((await own.json()).result.content[0].text)).toEqual({ found: "chairs" });
+    expect((await rpc("tools/call", { name: "echo", arguments: {} }, mine)).status).toBe(200);
+    expect(facilitator.verified).toHaveLength(0);
+
+    // Anyone else: sees what's sold, pays for a priced tool, and gets nothing that has no price (the gist neither).
+    expect((await rpc("tools/list")).status).toBe(200);
+    expect((await worker.fetch(new Request("https://app.test/api.json"), env)).status).toBe(200);
+    const bought = await pay((h) => rpc("tools/call", search, h));
+    expect(bought.first.status).toBe(402);
+    expect(JSON.parse((await bought.paid.json()).result.content[0].text)).toEqual({ found: "chairs" });
+    expect(facilitator.settled).toHaveLength(1);
+    expect((await rpc("tools/call", { name: "echo", arguments: {} })).status).toBe(401);
+    expect((await rpc("tools/call", { name: "gist", arguments: {} })).status).toBe(401);
+    expect((await worker.fetch(new Request("https://app.test/centroids.json"), env)).status).toBe(401);
+    expect((await worker.fetch(new Request("https://app.test/search?q=x"), env)).status).toBe(401);
+    expect((await rpc("tools/call", search, { authorization: "Bearer fgn_other" })).status).toBe(402); // someone else's token: a buyer
+
+    // Without prices it stays its owner's alone.
+    const closed = { ...env, CONFIG: { ...env.CONFIG, x402: undefined } };
+    expect((await worker.fetch(new Request("https://app.test/mcp", { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) }), closed)).status).toBe(401);
+});
