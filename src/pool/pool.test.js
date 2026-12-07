@@ -407,7 +407,7 @@ test("a private app: what it seals is indexed decrypted, served only to its publ
     const [alice, indexer] = await Promise.all([net.client(), net.client()]);
     const me = alice.getAddress().toLowerCase(), follow = [`${me}/me`];
     expect(() => configOf("u-x", { follow, private: true, publishView: "view" })).toThrow(/view/);
-    expect(() => configOf("u-x", { follow, private: true, x402: { payTo: ALICE, routes: { "GET /search": "$0.01" } } })).toThrow(/x402/);
+    expect(configOf("u-x", { follow, private: true, x402: { payTo: ALICE, routes: { "GET /search": "$0.01" } } }).x402.routes).toEqual({ "GET /search": "$0.01" }); // a private app may sell its reads
     expect(() => configOf("u-x", { follow, private: "yes" })).toThrow(/true or false/);
 
     const env = poolEnv();

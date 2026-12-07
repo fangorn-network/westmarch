@@ -44,10 +44,15 @@ export function reposOf({ follow, publishers, repos }) {
  * `step`: fold at most that many blocks per update, saving every step, even one that left the root where it was (so
  * the next update starts after it). For a run with hard limits (a Worker) and a store where a save is cheap (D1,
  * SQLite), not `fangornStore` (a tx a save). `caughtUp` (saved too) says whether the last update reached the head.
+ *
+ * `seed(patterns) → stitch CID | null`: with nothing saved, the stitch to fold on from (src/core/checkpoint.js)
+ * rather than the log's first block, which an RPC that prunes old logs can't serve. The lens has absorbed none of it,
+ * so its first changes are still every followed repo, from nothing.
  */
-export function stitcher(fangorn, config, { store = fangornStore(fangorn), lens, step } = {}) {
+export function stitcher(fangorn, config, { store = fangornStore(fangorn), lens, step, seed } = {}) {
     const patterns = patternsOf(config);
     let stitch, committed, loaded, caughtUp = true; // committed: the root last saved
+    let seeded; // the seed's stitch, until one of our own is saved
     let running, queued;
 
     const headsOf = async (s) => new Map(s ? (await fangorn.stitchHeads(s)).map((h) => [`${h.publisher}/${h.repo}`, h]) : []);
@@ -83,10 +88,12 @@ export function stitcher(fangorn, config, { store = fangornStore(fangorn), lens,
          */
         async update() {
             if (!loaded) { ({ stitch, root: committed } = await load()); loaded = true; }
+            if (!stitch && seed) seeded ??= await seed(patterns);
+            const prev = stitch ?? seeded; // what the fold starts from; `stitch` stays what the lens has absorbed
             // the block the current stitch reaches: where a step starts, and what a partial update saves again
-            const folded = async () => (stitch ? (await fangorn.readStitch(stitch)).t : fangorn.getConfig().fromBlock ?? 0n);
+            const folded = async () => (prev ? (await fangorn.readStitch(prev)).t : fangorn.getConfig().fromBlock ?? 0n);
             const upTo = step === undefined ? undefined : (await folded()) + BigInt(step);
-            const next = await fangorn.restitch(patterns, stitch, upTo);
+            const next = await fangorn.restitch(patterns, prev, upTo);
             const { root, t } = await fangorn.readStitch(next);
             if (root !== committed && lens && (await lens.apply(await changes(stitch, next)))?.partial) {
                 caughtUp = false;

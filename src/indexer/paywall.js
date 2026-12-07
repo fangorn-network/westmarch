@@ -67,6 +67,7 @@ const asResponse = ({ status, headers, body, isHtml }) =>
  * paywall.charge(req, handler, { paths?, body? }) → Response: `handler()` runs only when the request needs no payment or
  * its payment verified. `paths` are the route paths to match, first priced one wins (default: the URL's; the MCP branch
  * passes /mcp/<tool>, /mcp); `body` is the already parsed request body, if any.
+ * paywall.priced(req, { paths? }) → whether a price applies to it at all.
  */
 export function paywallOf(x402, network, { facilitator } = {}) {
     if (!x402?.routes || !Object.keys(x402.routes).length) return null;
@@ -86,6 +87,8 @@ export function paywallOf(x402, network, { facilitator } = {}) {
 
     return {
         routes: http.routes,
+        /** Whether `req` is to a priced route (`paths` as charge takes them). */
+        priced(req, { paths } = {}) { const url = new URL(req.url); return Boolean(contextOf(req, url, paths ?? [url.pathname])); },
         async charge(req, handler, { paths, body } = {}) {
             const url = new URL(req.url), ctx = contextOf(req, url, paths ?? [url.pathname], body);
             if (!ctx) return handler();

@@ -33,11 +33,14 @@
 //
 // Bindings: DB (D1), AI (Workers AI), ASSETS?, CONFIG (a JSON var: follow (publisher/repo pairs) or repos and publishers?,
 // network, publishView?, name?, publishPerDay?, grantPerDay?, instructions?, types?, schema?, rules?, index?, x402?), VALIDATOR (a service
-// binding to the app's validator Worker, src/indexer/validator.js) when CONFIG names rules, optionally FANGORN_URL and DEPLOYMENT
-// (deployedNetwork: another deployment of the network, e.g. a local sandbox chain), and the secret INDEXER_KEY: it signs the stitch blocks' uploads and the view's commits, and pays their gas.
+// binding to the app's validator Worker, src/indexer/validator.js) when CONFIG names rules, optionally FANGORN_URL, DEPLOYMENT
+// (deployedNetwork: another deployment of the network, e.g. a local sandbox chain) and CHECKPOINT (a stitch CID, or a URL
+// answering { stitch } such as a registry's /repos: where a new index starts, src/core/checkpoint.js; without it, from
+// the log's first block, which needs an RPC that still serves logs that old), and the secret INDEXER_KEY: it signs the stitch blocks' uploads and the view's commits, and pays their gas.
 
 import { DOCUMENT, QUERY, matryoshka } from "../embed/gemma.js";
 import { patternsOf, reposOf, stitcher } from "../core/stitcher.js";
+import { seedStitch } from "../core/checkpoint.js";
 import { d1Index, CHANGES_PER_RUN } from "../search/d1.js";
 import { d1Repos } from "../search/repos.js";
 import { savedGist } from "../search/centroids.js";
@@ -123,7 +126,10 @@ export async function update(env, log = console.log, { fangorn = fangornOf(env),
     let moved = behind || config.publishers || !names || names.some((n) => n.endsWith("*"));
     for (const repo of moved ? [] : names)
         if ((await registry.log({ repo }, from + 1n, head)).length) { moved = true; break; }
-    if (moved) log(`root ${await stitcher(fangorn, config, { store: index.store, lens: index.lens, step }).update()}`);
+    // A new index starts from CHECKPOINT's stitch (src/core/checkpoint.js), not the log's first block. Not a repos
+    // index: with follow ["*"] it is what others start from.
+    const seed = env.CHECKPOINT && config.index !== "repos" ? (patterns) => seedStitch(fangorn, patterns, env.CHECKPOINT) : undefined;
+    if (moved) log(`root ${await stitcher(fangorn, config, { store: index.store, lens: index.lens, step, seed }).update()}`);
     // Nothing moved: the next gate starts GATE_MARGIN short of this head, in case the RPC's log lagged it.
     else if (head - GATE_MARGIN > from) await index.setMeta("checked", (head - GATE_MARGIN).toString());
     const cards = await index.cardsMissing?.();
@@ -175,19 +181,31 @@ export function indexer({ name, instructions, tools = [] } = {}) {
         async scheduled(_, env, ctx) { ctx.waitUntil(update(env)); },
 
         // With CONFIG.x402, each priced route is paid for before it's served (src/indexer/paywall.js); the rest stay free.
+        // A private app serves its owner free (src/indexer/private.js). With CONFIG.x402 too it sells its reads: anyone else
+        // gets a priced route once they've paid for it, opened as the owner would see it, and nothing that has no price
+        // (the gist included: it's a preview of the content). MCP initialize and tools/list stay open, to see what's sold.
         async fetch(req, env) {
-            if (env.CONFIG.private) { const denied = await gatePrivate(req, env, fangornUrl(env)); if (denied) return denied; }
             const paywall = paywallFor(env, x402Network(env)), url = new URL(req.url);
+            let refused = null; // a private app's answer to someone who isn't its owner, unless they pay
+            if (env.CONFIG.private) {
+                refused = await gatePrivate(req, env, fangornUrl(env));
+                if (!refused) return worker.serve(req, env, { paywall });
+                if (!paywall) return refused;
+            }
             // The gist is a free preview: never charged, whatever a route pattern (GET /*, POST /mcp) would match.
-            if (!paywall || req.method === "OPTIONS" || url.pathname === "/centroids.json") return worker.serve(req, env, { paywall });
-            if (url.pathname !== "/mcp" || req.method !== "POST") return paywall.charge(req, () => worker.serve(req, env, { paywall }));
+            if (!paywall || req.method === "OPTIONS" || (url.pathname === "/centroids.json" && !refused)) return worker.serve(req, env, { paywall });
+            if (url.pathname !== "/mcp" || req.method !== "POST") {
+                if (refused && !paywall.priced(req)) return refused;
+                return paywall.charge(req, () => worker.serve(req, env, { paywall }));
+            }
             // MCP: one JSON-RPC message, priced by the tool it calls (/mcp/<tool>), else as /mcp.
             let msg;
             try { msg = await req.json(); } catch { return json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "not JSON" } }, 400); }
             const tool = msg?.method === "tools/call" && typeof msg.params?.name === "string" ? msg.params.name : null;
-            // The base gist tool too (not an app's own tool of that name: that's priced as the app says).
-            if (tool === "gist" && !tools.some((t) => t.name === "gist")) return worker.serve(req, env, { paywall, msg });
             const paths = tool ? [`/mcp/${tool}`, "/mcp"] : ["/mcp"];
+            if (refused && (Array.isArray(msg) || (tool && !paywall.priced(req, { paths })))) return refused;
+            // The base gist tool too (not an app's own tool of that name: that's priced as the app says).
+            if (!refused && tool === "gist" && !tools.some((t) => t.name === "gist")) return worker.serve(req, env, { paywall, msg });
             return paywall.charge(req, () => worker.serve(req, env, { paywall, msg }), { paths, body: msg });
         },
 
