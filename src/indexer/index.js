@@ -203,6 +203,9 @@ export function indexer({ name, instructions, tools = [] } = {}) {
             try { msg = await req.json(); } catch { return json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "not JSON" } }, 400); }
             const tool = msg?.method === "tools/call" && typeof msg.params?.name === "string" ? msg.params.name : null;
             const paths = tool ? [`/mcp/${tool}`, "/mcp"] : ["/mcp"];
+            // Anything but a tool call (initialize, tools/list) is charged only by a route for /mcp itself: x402's
+            // pattern "/mcp/*" also matches "/mcp", which would put a price on connecting.
+            if (!tool && !Array.isArray(msg) && !Object.keys(paywall.routes).some((k) => /^(POST|\*) \/mcp$/.test(k))) return worker.serve(req, env, { paywall, msg });
             if (refused && (Array.isArray(msg) || (tool && !paywall.priced(req, { paths })))) return refused;
             // The base gist tool too (not an app's own tool of that name: that's priced as the app says).
             if (!refused && tool === "gist" && !tools.some((t) => t.name === "gist")) return worker.serve(req, env, { paywall, msg });

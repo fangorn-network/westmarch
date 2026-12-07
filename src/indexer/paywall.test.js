@@ -129,6 +129,20 @@ test("the Worker: MCP priced per tool, discovery free, prices in /api.json", asy
     expect(facilitator.settled).toHaveLength(1);
 });
 
+test("the Worker: \"POST /mcp/*\" prices every tool call, and connecting and listing tools stay free", async () => {
+    const facilitator = fakeFacilitator();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+        const path = new URL(String(url)).pathname, body = init?.body ? JSON.parse(init.body) : null;
+        return Response.json(path.endsWith("/supported") ? SUPPORTED : path.endsWith("/verify") ? await facilitator.verify(body.paymentPayload, body.paymentRequirements) : await facilitator.settle(body.paymentPayload, body.paymentRequirements));
+    });
+    const env = { INDEXER_KEY: generatePrivateKey(), CONFIG: { name: "t", repos: ["notes"], network: "baseSepolia", x402: { payTo: PAY_TO, facilitator: "https://fac.test", routes: { "POST /mcp/*": "$0.01" } } } };
+    const worker = indexer({ tools: [{ name: "echo", description: "", inputSchema: { type: "object" }, run: (a) => a }] });
+    const rpc = (method, params) => worker.fetch(new Request("https://app.test/mcp", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) }), env);
+    expect((await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } })).status).toBe(200);
+    expect((await rpc("tools/list")).status).toBe(200);
+    expect((await rpc("tools/call", { name: "echo", arguments: {} })).status).toBe(402);
+});
+
 test("the Worker: the gist is a free preview, whatever the routes price; an app's own gist tool is priced as it says", async () => {
     const facilitator = fakeFacilitator();
     vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
