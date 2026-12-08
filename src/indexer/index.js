@@ -50,7 +50,7 @@ import { serveRead } from "./reads.js";
 import { stitchFilter } from "@fangorn-network/sdk";
 import { publish, FANGORN } from "./publisher.js";
 import { privateGate } from "./private.js";
-import { FORWARDED } from "./linked.js";
+import { FORWARDED, gistOf } from "./linked.js";
 import { checkerOf, fileOf, gatesOf, listOf } from "../core/validate.js";
 import { networkOf, fangornOf, fangornUrl, ORIGIN_HEADER } from "./env.js";
 import { paywallFor, NO_CHARGE, PAYMENT_HEADERS, FACILITATOR } from "./paywall.js";
@@ -82,7 +82,7 @@ const CENTROIDS_EVERY = 10 * 60_000;
  * The index CONFIG.index names: "repos" (a row per repo: head and card, src/search/repos.js), else records (src/search/d1.js), gated
  * by `gate` (gatesOf(CONFIG)): with schemas or rules in CONFIG, it serves only records that passed them.
  */
-export const indexOf = (env, fangorn, gate, perRun) => (env.CONFIG.index === "repos" ? d1Repos : d1Index)({ db: env.DB, fangorn, gate, perRun, open: env.SEALER?.open });
+export const indexOf = (env, fangorn, gate, perRun) => (env.CONFIG.index === "repos" ? d1Repos : d1Index)({ db: env.DB, fangorn, gate, perRun, open: env.SEALER?.open, gistOf });
 const encode = (env, prompt) => async (texts) =>
     (await env.AI.run(AI_MODEL, { text: texts.map((t) => prompt + t) })).data.map((v) => matryoshka(v));
 const CORS = { "access-control-allow-origin": "*", "access-control-allow-headers": `content-type, authorization, mcp-protocol-version, ${PAYMENT_HEADERS.request}`, "access-control-allow-methods": "GET, POST", "access-control-expose-headers": PAYMENT_HEADERS.expose };
@@ -134,6 +134,9 @@ export async function update(env, log = console.log, { fangorn = fangornOf(env),
     else if (head - GATE_MARGIN > from) await index.setMeta("checked", (head - GATE_MARGIN).toString());
     const cards = await index.cardsMissing?.();
     if (cards) log(`cards read ${cards}`);
+    // A repos index lists each repo by what its app holds, too: the gist of the MCP server its card names.
+    const gists = await index.gistsMissing?.();
+    if (gists) log(`gists asked ${gists}`);
     // The gate, before embedding: a refused record is never embedded. `verdicts` versions the view along with the root.
     if (gate) {
         const checker = await checkerOf(config, env.VALIDATOR);
