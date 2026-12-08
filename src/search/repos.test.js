@@ -2,8 +2,8 @@ import { test, expect } from "vitest";
 import { memoryNetwork } from "@fangorn-network/sdk/lib/test/testbed.js";
 import { FANGORN_REPO_EXTENSION } from "@fangorn-network/sdk";
 import { stitcher } from "../core/stitcher.js";
-import { d1Repos, textOf, gistSummary, SCHEMA } from "./repos.js";
-import { mcpOf, gistOf } from "../indexer/linked.js";
+import { d1Repos, textOf, gistSummary, mcpOf, SCHEMA } from "./repos.js";
+import { gistOf } from "../indexer/linked.js";
 import { d1Shim } from "../testing/fakes.js";
 import { mcpCall } from "../indexer/mcp.js";
 

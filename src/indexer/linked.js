@@ -4,8 +4,6 @@
 // one hop only (a forwarded call isn't forwarded again), with a timeout and a cap on what comes back.
 import { mcpOf } from "../search/repos.js";
 
-export { mcpOf };
-
 /** The header a forwarded call carries; an index that sees it doesn't forward again. */
 export const FORWARDED = "fangorn-forwarded";
 export const TIMEOUT_MS = 25_000; // an app index searching cold can take ~10 s (Fangorn Music did)
