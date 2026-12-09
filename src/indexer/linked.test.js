@@ -1,7 +1,8 @@
 import { test, expect } from "vitest";
 import { FANGORN_REPO_EXTENSION } from "@fangorn-network/sdk";
 import { mcpCall } from "./mcp.js";
-import { mcpOf, FORWARDED, MAX_CHARS } from "./linked.js";
+import { FORWARDED, MAX_CHARS } from "./linked.js";
+import { mcpOf } from "../search/repos.js";
 
 const P = "0x951f9e73fa32a83246782edb659ae1669c035bdf";
 const cardFor = (mcp) => ({ name: "Music", capabilities: { extensions: [{ uri: FANGORN_REPO_EXTENSION, params: { repo: "music", mcp } }] } });
