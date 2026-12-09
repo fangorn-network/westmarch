@@ -188,3 +188,27 @@ test("d1 deploy schema backfills existing records once and hybrid search merges 
     expect(await index.search(await embedder.query("elevator"), { ...opts, mode: "hybrid" }))
         .toMatchObject([{ id: "dream", score: 2 / 61 }]);
 });
+
+test("d1: a follow change keeps the records it already held for repos it still follows, drops the rest", async () => {
+    const net = memoryNetwork();
+    const [alice, indexer] = await Promise.all([net.client(), net.client()]);
+    const db = await d1Shim();
+    await db.exec(SCHEMA);
+    const run = (repos) => { const index = d1Index({ db, fangorn: indexer }); return stitcher(indexer, { repos }, { store: index.store, lens: index.lens }).update().then(() => index); };
+    const ids = async (index) => (await index.rows()).map((r) => `${r.repo}/${r.id}`).sort();
+
+    await alice.initRepo("arcade");
+    await alice.uploadBatch("arcade", [{ id: "t", type: "game", payload: { title: "table flip" } }]);
+    await alice.initRepo("pinball");
+    await alice.uploadBatch("pinball", [{ id: "p", type: "game", payload: { title: "flipper" } }]);
+    await alice.initRepo("darts");
+    await alice.uploadBatch("darts", [{ id: "d", type: "game", payload: { title: "bullseye" } }]);
+
+    expect(await ids(await run(["arcade", "darts"]))).toEqual(["arcade/t", "darts/d"]);
+    // adding a repo: arcade's rows were already held and unchanged; they must survive the new patterns
+    expect(await ids(await run(["arcade", "darts", "pinball"]))).toEqual(["arcade/t", "darts/d", "pinball/p"]);
+    // reordering is a pattern change too: nothing is lost
+    expect(await ids(await run(["pinball", "arcade", "darts"]))).toEqual(["arcade/t", "darts/d", "pinball/p"]);
+    // dropping a repo removes its rows
+    expect(await ids(await run(["pinball", "arcade"]))).toEqual(["arcade/t", "pinball/p"]);
+});
