@@ -123,6 +123,29 @@ test("POST /publish: the repo by default, types checked, a file uploaded as src,
     } finally { restore(); }
 });
 
+test("POST /publish: many records pinning one reference read its repo's state once, not once per record", async () => {
+    const net = memoryNetwork(), app = await net.client(), alice = privateKeyToAccount(generatePrivateKey());
+    const meta = new Map(), restore = fakeFangornNetwork(alice, ["plants"]);
+    const on = { fangorn: app, config: { repos: ["plants"], publishPerDay: 9 }, meta: { get: async (k) => meta.get(k), set: async (k, v) => meta.set(k, v) }, base: "https://f", domain: MEM_DOMAIN };
+    const stateAt = app.engine.stateAt.bind(app.engine);
+    const decodeRecord = app.engine.decodeRecord.bind(app.engine);
+    let reads = 0, decodes = 0;
+    app.engine.stateAt = (...a) => (reads++, stateAt(...a));
+    app.engine.decodeRecord = (...a) => (decodes++, decodeRecord(...a));
+    try {
+        const src = await publish(on, "fgn_alice", { record: { id: "source", type: "source-file", payload: {} } });
+        reads = 0; decodes = 0;
+        const records = Array.from({ length: 40 }, (_, i) => ({ id: `plant-${i}`, type: "plant", payload: { source: { id: "source" } } }));
+        await publish(on, "fgn_alice", { records, pin: ["source"] });
+        const pins = reads, pinDecodes = decodes; // the pins' reads, plus whatever the commit itself reads
+        expect((await app.engine.readRecord(alice.address, "plants", "plant-39")).payload.source).toEqual({ publisher: alice.address.toLowerCase(), repo: "plants", id: "source", cid: src.cid, type: "source-file" });
+        reads = 0; decodes = 0;
+        await publish(on, "fgn_alice", { records: records.map((r) => ({ ...r, payload: {} })) });
+        expect(pins - reads).toBe(1); // one state read for all 40 pins
+        expect(pinDecodes - decodes).toBe(1); // and one decode of the record they pin
+    } finally { restore(); }
+});
+
 test("POST /publish: the app's check refuses before any gas, with its reason, outside the quota", async () => {
     const net = memoryNetwork(), app = await net.client(), alice = privateKeyToAccount(generatePrivateKey());
     const meta = new Map(), restore = fakeFangornNetwork(alice, ["isw"]), seen = [];
