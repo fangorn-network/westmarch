@@ -36,11 +36,12 @@ test("the Worker's MCP: base tools on any index, and an app's tools added or rep
     expect(group.hits[0]).not.toHaveProperty("cid");
     expect((await tool(ctx, "search", { query: "x", type: "memo" }))[0].hits.map((h) => h.id)).toEqual(["u"]);
     expect((await tool(ctx, "search", { query: "x", type: "memo" }))[0].hits[0].text).toBe("chair");
-    const [whole] = await tool(ctx, "search", { query: "furniture", k: 1, full: true });
+    expect((await call(ctx, "tools/list")).tools[0].inputSchema.properties.full).toBeUndefined(); // not offered to agents
+    const [whole] = await BASE.search.run({ query: "furniture", k: 1, full: true }, ctx);            // the HTTP route's way
     expect(whole).toMatchObject({ payload: { title: expect.any(String) }, cid: expect.any(String) });
     const lexical = { ...ctx, query: () => { throw new Error("lexical mode should skip embeddings"); } };
-    expect(await tool(lexical, "search", { query: "furniture", keywords: "chair", mode: "lexical", full: true }))
-        .toMatchObject([{ id: "u", cid: expect.any(String) }]);
+    expect(await tool(lexical, "search", { query: "furniture", keywords: "chair", mode: "lexical" }))
+        .toMatchObject([{ repo: "notes", hits: [{ id: "u" }] }]);
     expect(await tool(ctx, "repos", {})).toEqual([{ publisher: alice.getAddress().toLowerCase(), repo: "notes", records: 2, types: { memo: 1, note: 1 } }]);
     const t = await tool(ctx, "get", { publisher: alice.getAddress(), repo: "notes", id: "t" });
     expect(t).toMatchObject({ id: "t", url: `https://gw/ipfs/${src}` });

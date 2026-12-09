@@ -271,7 +271,7 @@ MCP over streamable HTTP, stateless: one JSON-RPC 2.0 message per POST, answered
 
 #### Tool `search`
 
-Records ranked by relevance, as [`GET /search`](#get-search), but by default a line each, so an agent can pick a hit without paying for every payload: hits grouped by publisher and repo (the group holding the best hit first), each `{ id, type?, text, score }`. `text` is the payload's own `text`, else its `title`, `name` or `description`, else the payload as JSON, cut to 300 characters; `score` is rounded to 3 places. `get` (with `ids` for several) reads the whole records; `full: true` returns them here instead. When `Config.types` is set, `type` is an enum of its keys and the description lists what each one is.
+Records ranked by relevance, as [`GET /search`](#get-search), but by default a line each, so an agent can pick a hit without paying for every payload: hits grouped by publisher and repo (the group holding the best hit first), each `{ id, type?, text, score }`. `text` is the payload's own `text`, else its `title`, `name` or `description`, else the payload as JSON, cut to 300 characters; `score` is rounded to 3 places. `get` (with `ids` for several) reads the whole records. There is no option for whole records here: agents offered one took it and paid for every payload. When `Config.types` is set, `type` is an enum of its keys and the description lists what each one is.
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
@@ -280,9 +280,8 @@ Records ranked by relevance, as [`GET /search`](#get-search), but by default a l
 | `k` | integer | no | How many results, 1–50, default `10` |
 | `mode` | string | no | `hybrid` (default), `semantic`, or `lexical` |
 | `keywords` | string | no | Focused words for the lexical ranking. Defaults to `query` |
-| `full` | boolean | no | Whole records, as `GET /search` returns them |
 
-**Result:** `{ publisher: string, repo: string, hits: { id: string, type?: string, text: string, score: number }[] }[]`, or with `full`, [`Hit`](#hit)`[]`
+**Result:** `{ publisher: string, repo: string, hits: { id: string, type?: string, text: string, score: number }[] }[]`
 
 #### Tool `gist`
 

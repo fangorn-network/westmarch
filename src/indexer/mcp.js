@@ -68,14 +68,13 @@ async function getOne(a, { fangorn, gateway, index, sealer }) {
 export const BASE = {
     search: {
         name: "search",
-        description: "Find records by meaning and words. Hits come grouped by publisher and repo, each { id, type, text (the record in a line), score }; `get` reads a whole record, or set `full` for whole records here.",
+        description: "Find records by meaning and words. Hits come grouped by publisher and repo, each { id, type, text (the record in a line), score }. Pick from the lines, then `get` the ones you need (`ids` reads up to 20 at once).",
         inputSchema: { type: "object", required: ["query"], properties: {
             query: { type: "string", description: "What to look for, in your own words" },
             type: { type: "string", description: "Only records of this type" },
             mode: { type: "string", enum: ["hybrid", "semantic", "lexical"], description: "Ranking mode (default hybrid)" },
             keywords: { type: "string", description: "Optional focused terms for the full-text ranking" },
             k: { type: "integer", minimum: 1, maximum: 50, description: "How many results (default 10)" },
-            full: { type: "boolean", description: "Whole records (publisher, repo, id, cid, type, payload, score) instead of a line each" },
         } },
         async run(a, { index, query }) {
             const k = Math.min(Math.max(Math.floor(Number(a.k)) || 10, 1), 50);
@@ -83,7 +82,8 @@ export const BASE = {
             const phrase = String(a.query ?? "");
             const vec = mode === "lexical" ? null : await query(phrase);
             const hits = await index.search(vec, { k, mode, type: a.type, keywords: String(a.keywords ?? phrase) });
-            return a.full === true || a.full === "true" ? hits : leanHits(hits);
+            // `full` isn't offered to agents (they take it, and pay for every payload): the HTTP /search route sets it.
+            return a.full === true ? hits : leanHits(hits);
         },
     },
     gist: {
