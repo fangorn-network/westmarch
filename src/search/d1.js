@@ -3,6 +3,7 @@
 // fills them in afterwards, a bounded number per run. So a run never exceeds the encoder's budget, a failed
 // embed costs nothing but a retry, and rows seeded from elsewhere get vectors from this runtime only.
 
+import { stitchFilter } from "@fangorn-network/sdk";
 import { textOf } from "../embed/local.js";
 import { lexicalTerms, fuseRanks } from "./ranking.js";
 import { gateFor } from "../core/validate.js";
@@ -139,12 +140,23 @@ export function d1Index({ db, fangorn, gate = null, perRun = CHANGES_PER_RUN, op
     const verdict = `SELECT 1 FROM verdicts v WHERE v.publisher = records.publisher AND v.repo = records.repo AND v.id = records.id AND v.cid = records.cid AND v.checker = ${checker}`;
     const [allowed, args] = gate ? [`EXISTS (${verdict} AND v.reason IS NULL)`, checkerArgs] : ["1", []];
 
+    /** Deletes for the rows (and verdicts) of every held repo `patterns` don't follow. */
+    async function unfollowed(patterns) {
+        const follows = stitchFilter(patterns);
+        const { results } = await db.prepare("SELECT DISTINCT publisher, repo FROM records UNION SELECT DISTINCT publisher, repo FROM verdicts").all();
+        return results.filter((r) => !follows(r.publisher, r.repo)).flatMap((r) => ["records", "verdicts"].map((t) =>
+            db.prepare(`DELETE FROM ${t} WHERE publisher = ? AND repo = ?`).bind(r.publisher, r.repo)));
+    }
+
     const store = {
         load: () => getMeta("stitch"),
         /** The staged rows and the stitch, in one batch: D1 runs a batch as one transaction. */
         async save(it) {
             const same = json((await getMeta("stitch"))?.patterns) === json(it.patterns);
-            const ops = same ? [] : [db.prepare("DELETE FROM records"), db.prepare("DELETE FROM verdicts")]; // other patterns: the stitcher started over
+            // Other patterns: the stitcher started over, but the lens diffed each followed repo against what's held
+            // (changesSince skips rows it already has), so `pending` is NOT every followed repo whole. Keep the rows of
+            // repos still followed (that diff fixed them up) and drop only the repos the new patterns leave out.
+            const ops = same ? [] : await unfollowed(it.patterns);
             for (const op of pending) if (op.text == null) ops.push(
                 db.prepare("DELETE FROM records WHERE publisher = ? AND repo = ? AND id = ?").bind(op.publisher, op.repo, op.id),
                 db.prepare("DELETE FROM verdicts WHERE publisher = ? AND repo = ? AND id = ?").bind(op.publisher, op.repo, op.id));
