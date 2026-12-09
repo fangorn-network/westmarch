@@ -2,7 +2,7 @@
 // Worker of its own listed with it, with each one's owner and what routing a publish needs.
 
 import { DurableObject } from "cloudflare:workers";
-import { takes } from "./control.js";
+import { followerOf, takes } from "./control.js";
 
 /**
  * The apps in the pool (Durable Objects can't be listed, so this keeps the list), and the Workers of their own listed
@@ -33,4 +33,21 @@ export class Directory extends DurableObject {
     }
     /** The entries that take a publish into `publisher`'s `repo`: following it, publishing, not paused. */
     async routes(publisher, repo) { return (await this.list()).filter((r) => !r.paused && takes(r.meta, publisher, repo)); }
+    /**
+     * The pooled apps on `network` that follow any of `moved` ([{ publisher, repo }]), not paused: the ones the watcher
+     * wakes (src/pool/watcher.js). An entry without meta (made before the directory kept it) is woken by any move.
+     */
+    async followers(network, moved) {
+        const out = [];
+        for (const r of await this.list()) {
+            if (r.runtime !== "pool" || r.paused) continue;
+            if (!r.meta) { out.push(r.name); continue; }
+            if ((r.meta.network ?? "baseSepolia") !== network) continue;
+            const follows = followerOf(r.meta);
+            if (moved.some(({ publisher, repo }) => follows(publisher, repo))) out.push(r.name);
+        }
+        return out;
+    }
+    // ponytail: reads and matches every entry per call (once a minute, only when something moved). Index exact
+    // publisher/repo follows in SQL when the directory grows into the tens of thousands.
 }

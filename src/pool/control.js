@@ -36,11 +36,15 @@ export const metaOf = (config) => ({
     publishPerDay: config.publishPerDay ?? 0, priced: Boolean(config.x402),
 });
 
-/** Does a directory entry (its meta) take `publisher`'s `repo`? Follows it, and publishes. */
-export function takes(meta, publisher, repo) {
-    if (!meta?.publishPerDay) return false;
-    try { return stitchFilter(patternsOf(meta))(publisher.toLowerCase(), repo); } catch { return false; }
+/** A directory entry's (its meta's) follow patterns as `(publisher, repo) → boolean`: does it follow that repo? */
+export function followerOf(meta) {
+    let filter;
+    try { filter = stitchFilter(patternsOf(meta)); } catch { return () => false; }
+    return (publisher, repo) => { try { return filter(publisher.toLowerCase(), repo); } catch { return false; } };
 }
+
+/** Does a directory entry (its meta) take `publisher`'s `repo`? Follows it, and publishes. */
+export const takes = (meta, publisher, repo) => Boolean(meta?.publishPerDay) && followerOf(meta)(publisher, repo);
 
 const ether = (v, fallback) => parseEther(String(v ?? fallback));
 

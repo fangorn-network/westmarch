@@ -5,6 +5,7 @@ import { domains, domainsOn } from "./domains.js";
 import { NAME, RESERVED } from "./tenant.js";
 import { metaOf, ownerOf } from "./control.js";
 import { embedsOf } from "./app.js";
+import { startWatcher, watchMode, watcherOf } from "./watcher.js";
 
 const json = (v, status = 200) => new Response(JSON.stringify(v), { status, headers: { "content-type": "application/json", "access-control-allow-origin": "*" } });
 
@@ -45,6 +46,7 @@ export async function admin(req, env, name, action, { cf = domainsOn(env) && dom
         if (req.method !== "POST") return json({ error: "POST" }, 405);
         const s = await app[action]();
         if (s && action !== "run") await directory.add(name, { paused: s.paused });
+        if (s && action !== "pause") await startWatcher(env, s.config.network);
         return found(s);
     }
     if (req.method === "GET") return found(await app.status());
@@ -72,7 +74,25 @@ export async function admin(req, env, name, action, { cf = domainsOn(env) && dom
     }
     if (isNew) { const gas = await app.fund(); if (gas) status = { ...status, gas }; }
     await directory.add(name, { owner: isNew ? owner : undefined, runtime: "pool", url: status.hostname ? `https://${status.hostname}` : null, meta: metaOf(status.config), paused: status.paused });
+    await startWatcher(env, status.config.network);
     return json({ ...status, owner: entry?.owner ?? owner ?? null });
+}
+
+/**
+ * /_pool/watch (src/pool/watcher.js): GET → { mode, watchers: [status per network the pool's apps are on] }; POST starts
+ * those watchers first (after switching WATCH, so they run before any app is touched). Operators only.
+ */
+export async function watch(req, env) {
+    if (!authorized(req, env)) return json({ error: "Authorization: Bearer <ADMIN_TOKEN>" }, 401);
+    if (req.headers.get("x-westmarch-owner")) return json({ error: "operators only" }, 403);
+    if (req.method !== "GET" && req.method !== "POST") return json({ error: "GET or POST" }, 405);
+    const mode = watchMode(env);
+    if (mode === "poll") return json({ mode, watchers: [] });
+    const directory = env.DIRECTORY.get(env.DIRECTORY.idFromName("directory"));
+    const networks = [...new Set((await directory.list()).filter((r) => r.runtime === "pool").map((r) => r.meta?.network ?? "baseSepolia"))].sort();
+    if (req.method === "POST") await Promise.all(networks.map((n) => startWatcher(env, n)));
+    const watchers = await Promise.all(networks.map(async (n) => (await watcherOf(env, n).status()) ?? { network: n, running: false }));
+    return json({ mode, watchers });
 }
 
 /** A Worker of its own, listed so routes find it: PUT { url, follow | repos (+ publishers), network?, publishPerDay? }. */
