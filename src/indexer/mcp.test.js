@@ -3,7 +3,7 @@ import { memoryNetwork } from "@fangorn-network/sdk/lib/test/testbed.js";
 import { stitcher } from "../core/stitcher.js";
 import { d1Index, SCHEMA } from "../search/d1.js";
 import { d1Shim, fakeEmbedder } from "../testing/fakes.js";
-import { mcpCall, BASE } from "./mcp.js";
+import { mcpCall, BASE, leanHits, PER_HIT, TOTAL } from "./mcp.js";
 import { manifest } from "./index.js";
 
 test("the Worker's MCP: base tools on any index, and an app's tools added or replacing one", async () => {
@@ -31,11 +31,9 @@ test("the Worker's MCP: base tools on any index, and an app's tools added or rep
 
     // search: a line each, grouped by publisher and repo; `full` for whole records
     const [group] = await tool(ctx, "search", { query: "furniture", k: 1 });
-    expect(group).toMatchObject({ publisher: alice.getAddress().toLowerCase(), repo: "notes", hits: [{ id: expect.any(String), text: expect.any(String), score: expect.any(Number) }] });
-    expect(group.hits[0]).not.toHaveProperty("payload");
+    expect(group).toMatchObject({ publisher: alice.getAddress().toLowerCase(), repo: "notes", hits: [{ id: expect.any(String), payload: { title: expect.any(String) }, score: expect.any(Number) }] });
     expect(group.hits[0]).not.toHaveProperty("cid");
     expect((await tool(ctx, "search", { query: "x", type: "memo" }))[0].hits.map((h) => h.id)).toEqual(["u"]);
-    expect((await tool(ctx, "search", { query: "x", type: "memo" }))[0].hits[0].text).toBe("chair");
     expect((await call(ctx, "tools/list")).tools[0].inputSchema.properties.full).toBeUndefined(); // not offered to agents
     const [whole] = await BASE.search.run({ query: "furniture", k: 1, full: true }, ctx);            // the HTTP route's way
     expect(whole).toMatchObject({ payload: { title: expect.any(String) }, cid: expect.any(String) });
@@ -109,6 +107,17 @@ test("GET /api.json: the deployment, with a connect URL for the API's own origin
     expect(Object.fromEntries(q)).toEqual({ app: "https://isw.fangorn.network", repos: "isw", name: "isw", mcp: "https://isw.fangorn.network/mcp" });
     expect(manifest({ repos: ["a", "b"] }, at)).toEqual({ name: "isw", network: "baseSepolia", gateway: "https://gw", repos: ["a", "b"], types: {}, schema: null, rules: [], publish: false, mcp: "https://isw.fangorn.network/mcp" });
     expect(manifest({ repos: ["a"], schema: { type: "object" }, rules: "bafyR" }, at)).toMatchObject({ schema: { type: "object" }, rules: ["bafyR"] });
+});
+
+test("search inlines small payloads whole, and cuts a big one (or one past the total) to its line", () => {
+    const hit = (id, payload) => ({ publisher: "0xp", repo: "r", id, type: "t", cid: "c", score: 0.123456, payload });
+    const small = { text: "small one", n: 1 }, big = { text: "big one", rows: "x".repeat(PER_HIT) };
+    const [g] = leanHits([hit("a", small), hit("b", big)]);
+    expect(g.hits[0]).toEqual({ id: "a", type: "t", score: 0.123, payload: small });
+    expect(g.hits[1]).toEqual({ id: "b", type: "t", score: 0.123, text: "big one", more: true });
+    const many = leanHits(Array.from({ length: 20 }, (_, i) => hit(`m${i}`, { text: `m${i}`, pad: "y".repeat(PER_HIT - 40) })))[0].hits;
+    expect(many.filter((h) => h.payload).length).toBe(Math.floor(TOTAL / JSON.stringify(many[0].payload).length));
+    expect(many.at(-1)).toMatchObject({ text: "m19", more: true });
 });
 
 test("tools/call checks a tool's required arguments before running it, and names the ones that are wrong", async () => {

@@ -24,16 +24,27 @@ export function summaryOf(payload) {
     return s.length > MAX_SUMMARY ? `${s.slice(0, MAX_SUMMARY - 1)}…` : s;
 }
 
+// What search inlines: a hit's whole payload while it's small, so an agent rarely needs a `get` after it (each call
+// costs it a round trip and its reasoning, more than the bytes saved: measured). A payload past PER_HIT, or past the
+// TOTAL a search sends, is cut to its line.
+export const PER_HIT = 2000, TOTAL = 16000;
+const jsonOf = (v) => JSON.stringify(v, (_, x) => (typeof x === "bigint" ? x.toString() : x));
+
 /**
  * Search hits as an agent reads them: grouped by publisher and repo (the group of the best hit first), each hit
- * { id, type, text, score }. The payload, cid and the publisher on every hit are left out: `get` has them.
+ * { id, type, score, payload } while the payload fits the budget, else { id, type, score, text, more: true } (`get` it).
  */
 export function leanHits(hits) {
     const groups = new Map();
+    let spent = 0;
     for (const h of hits) {
         const k = `${h.publisher}/${h.repo}`;
         if (!groups.has(k)) groups.set(k, { publisher: h.publisher, repo: h.repo, hits: [] });
-        groups.get(k).hits.push({ id: h.id, ...(h.type != null && { type: h.type }), text: summaryOf(h.payload), score: roundScore(h.score) });
+        const size = h.payload == null ? 0 : jsonOf(h.payload).length;
+        const hit = { id: h.id, ...(h.type != null && { type: h.type }), score: roundScore(h.score) };
+        if (size <= PER_HIT && spent + size <= TOTAL) { spent += size; hit.payload = h.payload; }
+        else Object.assign(hit, { text: summaryOf(h.payload), more: true });
+        groups.get(k).hits.push(hit);
     }
     return [...groups.values()];
 }
@@ -68,7 +79,7 @@ async function getOne(a, { fangorn, gateway, index, sealer }) {
 export const BASE = {
     search: {
         name: "search",
-        description: "Find records by meaning and words. Hits come grouped by publisher and repo, each { id, type, text (the record in a line), score }. Pick from the lines, then `get` the ones you need (`ids` reads up to 20 at once).",
+        description: "Find records by meaning and words. Hits come grouped by publisher and repo, each { id, type, score, payload }; a big record comes as { text, more: true } instead: `get` it (`ids` reads up to 20 at once).",
         inputSchema: { type: "object", required: ["query"], properties: {
             query: { type: "string", description: "What to look for, in your own words" },
             type: { type: "string", description: "Only records of this type" },
