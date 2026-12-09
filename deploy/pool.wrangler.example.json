@@ -17,5 +17,5 @@
     { "tag": "v2", "new_sqlite_classes": ["Watcher"] }
   ],
   "alias": { "@huggingface/transformers": "./node_modules/@fangorn-network/westmarch/src/embed/no-model.js" },
-  "vars": { "POOL_ZONE": "fangorn.network", "POOL_SERVICE": "westmarch-pool", "CF_ACCOUNT_ID": "<account id>", "APPS_PER_OWNER": "3", "WATCH": "poll" }
+  "vars": { "POOL_ZONE": "fangorn.network", "POOL_SERVICE": "westmarch-pool", "CF_ACCOUNT_ID": "<account id>", "APPS_PER_OWNER": "3" }
 }

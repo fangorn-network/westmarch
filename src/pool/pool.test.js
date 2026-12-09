@@ -77,12 +77,12 @@ function namespace(Class, env) {
     };
 }
 
-function poolEnv({ cache = true, watch } = {}) {
+function poolEnv({ cache = true } = {}) {
     const env = { AI: fakeAI(), MASTER_KEY, ADMIN_TOKEN, POOL_ZONE: "pool.test" };
     env.APPS = namespace(App, env);
     env.DIRECTORY = namespace(Directory, env);
     if (cache) env.EMBEDS = namespace(Embeds, env);
-    if (watch) { env.WATCH = watch; env.WATCHERS = namespace(Watcher, env); }
+    env.WATCHERS = namespace(Watcher, env);
     return env;
 }
 const call = (env, method, path, body, token = ADMIN_TOKEN, opts) => pool.fetch(new Request(`https://pool.workers.dev${path}`, {
@@ -564,7 +564,7 @@ test("an environment's own fangorn.network: apps call it for grants, link to it 
         expect(res.status).toBe(401);
     } finally { globalThis.fetch = real; }
     expect(seen).toEqual(["https://staging.fangorn.network/api/grant"]);
-    expect(await get(env, "https://pool.workers.dev/_pool/health")).toEqual({ ok: true, service: "westmarch-pool", commit: "abc123", env: "staging", fangorn: "https://staging.fangorn.network/", watch: "poll" });
+    expect(await get(env, "https://pool.workers.dev/_pool/health")).toEqual({ ok: true, service: "westmarch-pool", commit: "abc123", env: "staging", fangorn: "https://staging.fangorn.network/" });
 });
 
 test("DEPLOYMENT lays another deployment of a network over the SDK's (a sandbox chain): apps and gas use it", async () => {
@@ -603,14 +603,14 @@ test("followers: the pooled apps on a network that follow any repo that moved, m
     expect(await followers("baseSepolia", [BOB, "nothing"])).toEqual([]);
 });
 
-test("WATCH=shared: the watcher wakes only the apps whose repos moved; between wakes, apps run only on the backstop", async () => {
+test("the watcher wakes only the apps whose repos moved; between wakes, apps run only on the backstop", async () => {
     const net = memoryNetwork();
     const [alice, indexer] = await Promise.all([net.client(), net.client()]);
     await alice.initRepo("shop");
     await alice.uploadBatch("shop", [{ id: "oak-table", type: "item", payload: { title: "oak table" } }]);
     await alice.initRepo("blog");
     await alice.uploadBatch("blog", [{ id: "first-post", type: "post", payload: { title: "first post" } }]);
-    const env = poolEnv({ watch: "shared" });
+    const env = poolEnv();
     await call(env, "PUT", "/_pool/apps/shop", { repos: ["shop"] });
     await call(env, "PUT", "/_pool/apps/blog", { repos: ["blog"] });
     const [shop, blog] = await Promise.all(["shop", "blog"].map((n) => env.APPS.instance(n)));
@@ -629,7 +629,7 @@ test("WATCH=shared: the watcher wakes only the apps whose repos moved; between w
     // The watcher's first run reads from MARGIN blocks back (here: the whole short log): both are woken, once.
     await watcher.alarm();
     expect(await watcher.ctx.storage.getAlarm()).toBeGreaterThan(Date.now());
-    expect((await (await call(env, "GET", "/_pool/watch")).json()).watchers).toMatchObject([{ network: "baseSepolia", mode: "shared", running: true, lastError: null, totals: { woken: 2, failed: 0 } }]);
+    expect((await (await call(env, "GET", "/_pool/watch")).json()).watchers).toMatchObject([{ network: "baseSepolia", running: true, lastError: null, totals: { woken: 2, failed: 0 } }]);
     await shop.alarm();
     await blog.alarm();
 
@@ -667,12 +667,12 @@ test("WATCH=shared: the watcher wakes only the apps whose repos moved; between w
     expect(await blog.ctx.storage.get("woken")).toBeUndefined();
 });
 
-test("WATCH=shared: an app runs again in RUN_EVERY while it has work left; a woken run that fails keeps its wake", async () => {
+test("an app runs again in RUN_EVERY while it has work left; a woken run that fails keeps its wake", async () => {
     const net = memoryNetwork();
     const [alice, indexer] = await Promise.all([net.client(), net.client()]);
     await alice.initRepo("shop");
     await alice.uploadBatch("shop", Array.from({ length: 130 }, (_, i) => ({ id: `item-${i}`, type: "item", payload: { title: `item number ${i}` } })));
-    const env = poolEnv({ watch: "shared", cache: false });
+    const env = poolEnv({ cache: false });
     await call(env, "PUT", "/_pool/apps/shop", { repos: ["shop"] });
     const shop = await env.APPS.instance("shop");
     shop.runOpts = { fangorn: indexer };
@@ -706,31 +706,9 @@ test("WATCH=shared: an app runs again in RUN_EVERY while it has work left; a wok
     expect(await shop.ctx.storage.get("woken")).toBe(2);
 });
 
-test("WATCH=shadow: the watcher records which apps it would wake, and apps keep polling", async () => {
-    const net = memoryNetwork();
-    const [alice, indexer] = await Promise.all([net.client(), net.client()]);
-    await alice.initRepo("shop");
-    await alice.uploadBatch("shop", [{ id: "oak-table", type: "item", payload: { title: "oak table" } }]);
-    const env = poolEnv({ watch: "shadow" });
-    await call(env, "PUT", "/_pool/apps/shop", { repos: ["shop"] });
-    const shop = await env.APPS.instance("shop"), watcher = await env.WATCHERS.instance("baseSepolia");
-    shop.runOpts = watcher.runOpts = { fangorn: indexer };
-    await shop.alarm();
-    expect((await alarmsOf(env, "shop")).shop).toBeLessThanOrEqual(RUN_EVERY);
-
-    await watcher.alarm();
-    expect(await shop.ctx.storage.get("woken")).toBeUndefined();
-    const { watchers } = await (await call(env, "GET", "/_pool/watch")).json();
-    expect(watchers).toMatchObject([{ mode: "shadow", last: { moved: 1, apps: 1, wouldWake: ["shop"] }, totals: { woken: 0 } }]);
-});
-
-test("/_pool/watch: operators only; empty when apps poll; POST starts the watchers of the networks apps are on", async () => {
-    const polling = poolEnv();
-    expect(await (await call(polling, "GET", "/_pool/watch")).json()).toEqual({ mode: "poll", watchers: [] });
-    polling.WATCH = "shared"; // without the WATCHERS binding it's still poll
-    expect(await (await call(polling, "GET", "/_pool/watch")).json()).toEqual({ mode: "poll", watchers: [] });
-
-    const env = poolEnv({ watch: "shared" });
+test("/_pool/watch: operators only; the watchers of the networks apps are on, and POST starts any that stopped", async () => {
+    const env = poolEnv();
+    expect(await (await call(env, "GET", "/_pool/watch")).json()).toEqual({ watchers: [] });
     expect((await call(env, "GET", "/_pool/watch", undefined, "wrong")).status).toBe(401);
     expect((await asOwner(env, ALICE, "GET", "/_pool/watch")).status).toBe(403);
     await call(env, "PUT", "/_pool/apps/mainnet", { repos: ["shop"], network: "base" });
@@ -741,43 +719,18 @@ test("/_pool/watch: operators only; empty when apps poll; POST starts the watche
         expect.objectContaining({ network: "base", running: false }), { network: "baseSepolia", running: false }]);
     const started = await (await call(env, "POST", "/_pool/watch")).json();
     expect(started.watchers.map((w) => [w.network, w.running])).toEqual([["base", true], ["baseSepolia", true]]);
-
-    // Back to poll: a watcher stops at its next alarm.
-    env.WATCH = "poll";
-    await base.ctx.storage.deleteAlarm(); // the runtime clears an alarm as it fires
-    await base.alarm();
-    expect(await base.ctx.storage.getAlarm()).toBeNull();
 });
 
-test("switched from shared back to poll: the watcher wakes every app on its network once, so they poll again, and stops", async () => {
+test("after a deploy, an app's next run starts its network's watcher; one that stopped is started again", async () => {
     const net = memoryNetwork();
-    const [alice, indexer] = await Promise.all([net.client(), net.client()]);
-    await alice.initRepo("shop");
-    await alice.uploadBatch("shop", [{ id: "oak-table", type: "item", payload: { title: "oak table" } }]);
-    const env = poolEnv({ watch: "shared" });
+    const indexer = await net.client();
+    const env = poolEnv();
     await call(env, "PUT", "/_pool/apps/shop", { repos: ["shop"] });
-    await call(env, "PUT", "/_pool/apps/quiet", { repos: ["nothing-here"] });
-    await call(env, "PUT", "/_pool/apps/mainnet", { repos: ["shop"], network: "base" });
-    const [shop, quiet] = await Promise.all(["shop", "quiet"].map((n) => env.APPS.instance(n)));
-    const watcher = await env.WATCHERS.instance("baseSepolia");
-    shop.runOpts = quiet.runOpts = watcher.runOpts = { fangorn: indexer };
+    const shop = await env.APPS.instance("shop"), watcher = await env.WATCHERS.instance("baseSepolia");
+    shop.runOpts = { fangorn: indexer };
+    await watcher.ctx.storage.deleteAlarm(); // a watcher that isn't running (a new deploy, or it stopped)
     await shop.alarm();
-    await quiet.alarm();
-    await watcher.alarm(); // a shared run: it remembers the mode
-    await shop.alarm();
-    expect(Object.values(await alarmsOf(env, "shop", "quiet")).every((ms) => ms > BACKSTOP_EVERY - 5_000)).toBe(true);
-    const mainnetAlarm = await (await env.APPS.instance("mainnet")).ctx.storage.getAlarm();
-
-    env.WATCH = "poll";
-    await watcher.ctx.storage.deleteAlarm(); // the runtime clears an alarm as it fires
-    await watcher.alarm();
-    expect(await alarmsOf(env, "shop", "quiet")).toEqual({ shop: expect.any(Number), quiet: expect.any(Number) });
-    expect(Object.values(await alarmsOf(env, "shop", "quiet")).every((ms) => ms <= 0)).toBe(true);
-    expect(await (await env.APPS.instance("mainnet")).ctx.storage.getAlarm()).toBe(mainnetAlarm); // another network's watcher hands its own apps back
-    expect(await watcher.ctx.storage.getAlarm()).toBeNull();
-    expect(await watcher.ctx.storage.get("cursor")).toBeUndefined(); // a restart begins at the head
-    await quiet.alarm();
-    const polling = (await alarmsOf(env, "quiet")).quiet;
-    expect(polling).toBeGreaterThan(RUN_EVERY - 5_000);
-    expect(polling).toBeLessThanOrEqual(RUN_EVERY);
+    expect(await watcher.ctx.storage.getAlarm()).toBeLessThanOrEqual(Date.now());
+    expect(env.WATCHERS.instance("base")).toBeUndefined(); // only its own network's
 });
+

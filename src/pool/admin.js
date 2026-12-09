@@ -5,7 +5,7 @@ import { domains, domainsOn } from "./domains.js";
 import { NAME, RESERVED } from "./tenant.js";
 import { metaOf, ownerOf } from "./control.js";
 import { embedsOf } from "./app.js";
-import { startWatcher, watchMode, watcherOf } from "./watcher.js";
+import { startWatcher, watcherOf } from "./watcher.js";
 
 const json = (v, status = 200) => new Response(JSON.stringify(v), { status, headers: { "content-type": "application/json", "access-control-allow-origin": "*" } });
 
@@ -79,20 +79,18 @@ export async function admin(req, env, name, action, { cf = domainsOn(env) && dom
 }
 
 /**
- * /_pool/watch (src/pool/watcher.js): GET → { mode, watchers: [status per network the pool's apps are on] }; POST starts
- * those watchers first (after switching WATCH, so they run before any app is touched). Operators only.
+ * /_pool/watch (src/pool/watcher.js): GET → { watchers: [status of each network's watcher the pool's apps are on] };
+ * POST starts any that aren't running first. Operators only.
  */
 export async function watch(req, env) {
     if (!authorized(req, env)) return json({ error: "Authorization: Bearer <ADMIN_TOKEN>" }, 401);
     if (req.headers.get("x-westmarch-owner")) return json({ error: "operators only" }, 403);
     if (req.method !== "GET" && req.method !== "POST") return json({ error: "GET or POST" }, 405);
-    const mode = watchMode(env);
-    if (mode === "poll") return json({ mode, watchers: [] });
     const directory = env.DIRECTORY.get(env.DIRECTORY.idFromName("directory"));
     const networks = [...new Set((await directory.list()).filter((r) => r.runtime === "pool").map((r) => r.meta?.network ?? "baseSepolia"))].sort();
     if (req.method === "POST") await Promise.all(networks.map((n) => startWatcher(env, n)));
     const watchers = await Promise.all(networks.map(async (n) => (await watcherOf(env, n).status()) ?? { network: n, running: false }));
-    return json({ mode, watchers });
+    return json({ watchers });
 }
 
 /** A Worker of its own, listed so routes find it: PUT { url, follow | repos (+ publishers), network?, publishPerDay? }. */

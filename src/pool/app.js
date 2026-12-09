@@ -1,6 +1,7 @@
 // One app in the pool: a Durable Object holding its config, sealed gas key and SQLite index. It serves the indexer's
-// routes (src/indexer/) over that index, and runs the indexer's `update` on an alarm instead of a cron: every RUN_EVERY
-// ms, or with WATCH=shared (src/pool/watcher.js) only when woken, while it has work left, and every BACKSTOP_EVERY ms.
+// routes (src/indexer/) over that index, and runs the indexer's `update` on an alarm instead of a cron: when the
+// network's watcher wakes it (src/pool/watcher.js: a followed repo moved), every RUN_EVERY ms while it has work left,
+// and every BACKSTOP_EVERY ms in case the watcher missed something.
 
 import { DurableObject } from "cloudflare:workers";
 import { indexer, update } from "../indexer/index.js";
@@ -10,10 +11,10 @@ import { embedCache } from "./embeds.js";
 import { appEnv, configOf, newKey, openKey, sealerOf, RUN_EVERY } from "./tenant.js";
 import { gasStation, publishes } from "./control.js";
 import { networkOf } from "../indexer/env.js";
-import { watchMode } from "./watcher.js";
+import { startWatcher } from "./watcher.js";
 
 const GAS_EVERY = 15 * 60_000;
-/** With WATCH=shared, how often an app with nothing to do runs anyway: in case the watcher missed a move. */
+/** How often an app with nothing to do runs anyway: in case the watcher missed a move. */
 export const BACKSTOP_EVERY = 6 * 60 * 60_000;
 
 const routes = indexer();
@@ -148,13 +149,13 @@ export class App extends DurableObject {
 
     /**
      * When the next run is, after one that returned `ran` (src/indexer/index.js update: { next }, null if it failed).
-     * Woken while it ran: now. Polling, or a failed run: in RUN_EVERY. With WATCH=shared: when it has work left (at
-     * least RUN_EVERY from now), else on the backstop.
+     * Woken while it ran: now. A failed run: in RUN_EVERY. Else when it has work left (at least RUN_EVERY from now),
+     * or on the backstop.
      */
     nextRun(ran, wokenAgain) {
         const now = Date.now(), soon = now + RUN_EVERY;
         if (wokenAgain) return now;
-        if (watchMode(this.env) !== "shared" || !ran) return soon;
+        if (!ran) return soon;
         const backstop = now + (Number(this.env.BACKSTOP_EVERY) || BACKSTOP_EVERY);
         return ran.next == null ? backstop : Math.min(Math.max(ran.next, soon), backstop);
     }
@@ -227,6 +228,7 @@ export class App extends DurableObject {
         const env = await this.appEnv();
         if (!env || (await this.ctx.storage.get("paused"))) return;
         const name = await this.ctx.storage.get("name"), woken = await this.ctx.storage.get("woken");
+        await startWatcher(this.env, env.CONFIG.network); // a no-op while it runs: this is what starts it after a deploy
         this.usage.runs++;
         const t0 = Date.now();
         let ran = null;
