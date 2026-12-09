@@ -6,6 +6,7 @@ import { paywallOf, routesOf, NO_CHARGE } from "./paywall.js";
 import { indexer } from "./index.js";
 import { SCHEMA } from "../search/d1.js";
 import { d1Shim } from "../testing/fakes.js";
+import { routeOf } from "../pool/tenant.js";
 
 const NET = "eip155:84532", PAY_TO = "0x000000000000000000000000000000000000dEaD";
 const SUPPORTED = { kinds: [{ x402Version: 2, scheme: "exact", network: NET }], extensions: [], signers: {} };
@@ -212,4 +213,25 @@ test("a private app with prices: its owner reads free, anyone else only what the
     // Without prices it stays its owner's alone.
     const closed = { ...env, CONFIG: { ...env.CONFIG, x402: undefined } };
     expect((await worker.fetch(new Request("https://app.test/mcp", { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) }), closed)).status).toBe(401);
+});
+
+test("an app served by path names its own public URL as the 402's resource, and still matches routes on its own path", async () => {
+    const facilitator = fakeFacilitator();
+    const paywall = paywallOf({ payTo: PAY_TO, routes: { "POST /mcp": "$0.01" } }, NET, { facilitator });
+    const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "search", arguments: { query: "usdc" } } });
+    /** A call as the pool hands it to the app: /apps/shop stripped, its public base in x-westmarch-origin. */
+    const viaPool = (url, h = {}) => routeOf(new Request(url, { method: "POST", body, headers: { "content-type": "application/json", ...h } }), "pool.test").req;
+    let runs = 0;
+    const handler = () => { runs++; return ok(); };
+
+    const call = await pay((h) => paywall.charge(viaPool("https://x.workers.dev/apps/shop/mcp", h), handler));
+    expect(call.first.status).toBe(402);
+    expect(call.required.resource.url).toBe("https://x.workers.dev/apps/shop/mcp");
+    expect(call.paid.status).toBe(200);
+    expect(runs).toBe(1);
+    expect(facilitator.settled).toHaveLength(1);
+
+    // by host the path arrives whole, and a client can't name a resource of its own
+    const byHost = await paywall.charge(viaPool("https://shop.pool.test/mcp", { "x-westmarch-origin": "https://evil.test/x" }), handler);
+    expect(buyer.getPaymentRequiredResponse((h) => byHost.headers.get(h), await byHost.clone().json()).resource.url).toBe("https://shop.pool.test/mcp");
 });

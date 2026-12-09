@@ -112,10 +112,10 @@ function bytesOf(file) {
 /**
  * The payload with each `pin` key's reference ({ publisher?, repo?, id }, or an array of them) replaced by that record
  * at its current version: { publisher, repo, id, cid, type }. One head and one state read per repo, however many
- * references it holds (a Worker run has few subrequests). A reference to nothing is a 400.
+ * references it holds (a Worker run has few subrequests, and a state read costs CPU in the size of the repo): `repos`
+ * is that cache, shared by every record of a publish. A reference to nothing is a 400.
  */
-async function pinned(fangorn, payload, pin, { owner, repo }) {
-    const repos = new Map();
+async function pinned(fangorn, payload, pin, { owner, repo }, repos = new Map()) {
     const stateOf = (publisher, name) => {
         const key = `${publisher.toLowerCase()}/${name}`;
         if (!repos.has(key)) repos.set(key, (async () => {
@@ -127,10 +127,14 @@ async function pinned(fangorn, payload, pin, { owner, repo }) {
     };
     const one = async (ref) => {
         if (typeof ref?.id !== "string") throw fail(400, "a pinned reference is { publisher?, repo?, id }");
-        const publisher = ref.publisher ?? owner, name = ref.repo ?? repo, at = await stateOf(publisher, name), cid = at?.state.get(ref.id);
-        if (!cid) throw fail(400, `no record ${publisher}/${name}/${ref.id} to pin`);
-        const record = await fangorn.engine.decodeRecord(ref.id, cid, at.head);
-        return { publisher: publisher.toLowerCase(), repo: name, id: ref.id, cid: record.cid ?? cid.toString(), type: record.type };
+        const publisher = ref.publisher ?? owner, name = ref.repo ?? repo, key = `${publisher.toLowerCase()}/${name}#${ref.id}`;
+        if (!repos.has(key)) repos.set(key, (async () => {
+            const at = await stateOf(publisher, name), cid = at?.state.get(ref.id);
+            if (!cid) throw fail(400, `no record ${publisher}/${name}/${ref.id} to pin`);
+            const record = await fangorn.engine.decodeRecord(ref.id, cid, at.head);
+            return { publisher: publisher.toLowerCase(), repo: name, id: ref.id, cid: record.cid ?? cid.toString(), type: record.type };
+        })());
+        return { ...(await repos.get(key)) };
     };
     const out = { ...payload };
     for (const key of pin) {
@@ -197,7 +201,8 @@ export async function publish({ fangorn, config, meta, check, base = FANGORN, do
     if (used + commits.length > config.publishPerDay) throw fail(429, `this app's ${config.publishPerDay} publishes for today are used`);
 
     const owner = grant.address, publisher = owner.toLowerCase();
-    for (const c of commits) c.records = await Promise.all(c.records.map(async (r) => ({ ...r, payload: await pinned(fangorn, r.payload ?? {}, c.pin, { owner, repo: c.repo }) })));
+    const states = new Map(); // one head and state read per pinned repo for the whole publish, not per record
+    for (const c of commits) c.records = await Promise.all(c.records.map(async (r) => ({ ...r, payload: await pinned(fangorn, r.payload ?? {}, c.pin, { owner, repo: c.repo }, states) })));
     if (bytes) {
         const r = commits[0].records[0], json = "json" in file;
         const stored = sealer ? await sealer.sealFile(publisher, commits[0].repo, r.id, bytes) : bytes;
