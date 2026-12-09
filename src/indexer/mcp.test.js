@@ -97,3 +97,27 @@ test("GET /api.json: the deployment, with a connect URL for the API's own origin
     expect(manifest({ repos: ["a", "b"] }, at)).toEqual({ name: "isw", network: "baseSepolia", gateway: "https://gw", repos: ["a", "b"], types: {}, schema: null, rules: [], publish: false, mcp: "https://isw.fangorn.network/mcp" });
     expect(manifest({ repos: ["a"], schema: { type: "object" }, rules: "bafyR" }, at)).toMatchObject({ schema: { type: "object" }, rules: ["bafyR"] });
 });
+
+test("tools/call checks a tool's required arguments before running it, and names the ones that are wrong", async () => {
+    let ran = 0;
+    const echo = { name: "echo", description: "", inputSchema: { type: "object", required: ["publisher", "repo", "id"],
+        properties: { publisher: { type: "string" }, repo: { type: "string" }, id: { type: "string" }, k: { type: "integer" } } },
+        run: async (a) => (ran++, a) };
+    const ctx = { index: { search: async () => [] }, name: "t", instructions: "", tools: [echo] };
+    let n = 0;
+    const call = async (name, args) => (await mcpCall(ctx, { jsonrpc: "2.0", id: ++n, method: "tools/call", params: { name, arguments: args } })).result;
+
+    const missing = await call("echo", { publisher: "0xabc", id: "t" });
+    expect(missing.isError).toBe(true);
+    expect(missing.content[0].text).toBe("echo needs repo (and publisher, id)");
+    expect((await call("echo", {})).content[0].text).toBe("echo needs publisher, repo, id");
+    expect((await call("echo", { publisher: "0xabc", repo: "", id: "t" })).content[0].text).toBe("echo needs repo (and publisher, id)");
+    expect((await call("echo", { publisher: "0xabc", repo: 7, id: "t" })).content[0].text).toBe("echo: repo must be a string");
+    expect((await call("echo", undefined)).content[0].text).toBe("echo needs publisher, repo, id");
+    expect(ran).toBe(0);
+
+    expect(JSON.parse((await call("echo", { publisher: "0xabc", repo: "notes", id: "t" })).content[0].text)).toMatchObject({ repo: "notes" });
+    expect(ran).toBe(1);
+    // the base tools are checked the same way: search without a query
+    expect((await call("search", {})).content[0].text).toBe("search needs query");
+});

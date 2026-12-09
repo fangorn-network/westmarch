@@ -174,6 +174,22 @@ function baseTools({ publish, types, repos }) {
 }
 
 /**
+ * Why `args` can't go to `tool.run`, or null: its schema's `required` arguments that are missing (or an empty string),
+ * then any argument the schema types as a string that isn't one. Checked here, once, for every tool (an app's too), so a
+ * left-out argument gets a message naming it rather than whatever a library throws for `undefined`.
+ */
+export function argumentsError(tool, args) {
+    const { required = [], properties = {} } = tool.inputSchema ?? {};
+    const missing = required.filter((k) => args[k] === undefined || args[k] === null || args[k] === "");
+    if (missing.length) {
+        const rest = required.filter((k) => !missing.includes(k));
+        return `${tool.name} needs ${missing.join(", ")}${rest.length ? ` (and ${rest.join(", ")})` : ""}`;
+    }
+    const notString = Object.keys(args).find((k) => properties[k]?.type === "string" && args[k] != null && typeof args[k] !== "string");
+    return notString ? `${tool.name}: ${notString} must be a string` : null;
+}
+
+/**
  * One JSON-RPC message → its answer (null for a notification).
  * ctx: `index` (d1Index, or d1Repos with `repos` set: then the base tools are REPOS), `query(text)` → vector, `fangorn` (a reader), `gateway`, `name`, `instructions`,
  * `types` (CONFIG.types), `publish(token, body)` and `connect` (where the app publishes; publish is listed only then),
@@ -196,7 +212,10 @@ export async function mcpCall(ctx, msg) {
             const tool = tools.find((t) => t.name === msg.params?.name);
             try {
                 if (!tool) throw new Error(`unknown tool ${msg.params?.name}`);
-                return ok(text(await tool.run(msg.params?.arguments ?? {}, ctx)));
+                const args = msg.params?.arguments ?? {};
+                const wrong = argumentsError(tool, args);
+                if (wrong) throw new Error(wrong);
+                return ok(text(await tool.run(args, ctx)));
             } catch (e) { return ok({ isError: true, content: [{ type: "text", text: e?.message ?? String(e) }] }); }
         }
         default: return { jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: `unknown method ${msg.method}` } };

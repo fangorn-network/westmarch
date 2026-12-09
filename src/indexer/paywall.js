@@ -15,6 +15,7 @@
 
 import { x402ResourceServer, x402HTTPResourceServer, HTTPFacilitatorClient, prepareHttpServer, withPrivateCacheControl } from "@x402/core/server";
 import { ExactEvmScheme } from "@x402/evm/exact/server";
+import { ORIGIN_HEADER } from "./env.js";
 
 export const FACILITATOR = "https://x402.org/facilitator";
 /** A handler's response with this header (any value) is passed through unsettled; the header is dropped. */
@@ -35,12 +36,20 @@ export function routesOf(x402, fallback) {
     return routes;
 }
 
+/**
+ * `url` is the request as this app sees it: routes match its path. `getUrl` (the 402's resource) is the app's PUBLIC
+ * URL: an app the pool serves by path gets /apps/<name> stripped off and its public base in ORIGIN_HEADER
+ * (src/pool/tenant.js routeOf, which drops a client's own), so the resource names this app, not the pool.
+ */
 class FetchAdapter {
     constructor(req, url, body) { this.req = req; this.url = url; this.body = body; }
     getHeader(name) { return this.req.headers.get(name) ?? undefined; }
     getMethod() { return this.req.method; }
     getPath() { return this.url.pathname; }
-    getUrl() { return this.url.href; }
+    getUrl() {
+        const base = this.req.headers.get(ORIGIN_HEADER);
+        return base ? `${base.replace(/\/$/, "")}${this.url.pathname}${this.url.search}` : this.url.href;
+    }
     getAcceptHeader() { return this.req.headers.get("accept") ?? ""; }
     getUserAgent() { return this.req.headers.get("user-agent") ?? ""; }
     getQueryParams() {
