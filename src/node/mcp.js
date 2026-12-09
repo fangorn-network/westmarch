@@ -19,7 +19,16 @@ const fail = (text) => ({ isError: true, content: [{ type: "text", text }] });
 
 export function mcpServer({ index, fangorn }) {
     const server = new McpServer({ name: "fangorn-indexer", version: "0.0.1" });
-    const reposQ = index.db.prepare("SELECT publisher, repo, count(*) AS records FROM records GROUP BY publisher, repo ORDER BY publisher, repo");
+    const reposQ = index.db.prepare("SELECT publisher, repo, coalesce(type, '(none)') AS type, count(*) AS n FROM records GROUP BY publisher, repo, type ORDER BY publisher, repo, type");
+    /** One entry per repo: { publisher, repo, records, types: { type: count } }, as the pool's repos tool answers. */
+    const repos = () => {
+        const out = new Map();
+        for (const r of reposQ.all()) {
+            const k = `${r.publisher}/${r.repo}`, at = out.get(k) ?? { publisher: r.publisher, repo: r.repo, records: 0, types: {} };
+            at.records += r.n; at.types[r.type] = r.n; out.set(k, at);
+        }
+        return [...out.values()];
+    };
 
     server.registerTool("search", {
         description: "Search the indexed Fangorn records by meaning and by words. Returns the best matches, each with "
@@ -36,9 +45,9 @@ export function mcpServer({ index, fangorn }) {
     }, async ({ query, ...opts }) => ok(await index.search(query, opts)));
 
     server.registerTool("repos", {
-        description: "Every repo in the index: publisher, repo name, and how many records it holds.",
+        description: "Every repo in the index: publisher, repo name, how many records it holds, and how many of each record type (the names search's `type` filter takes).",
         inputSchema: {},
-    }, async () => ok(reposQ.all().map((r) => ({ ...r }))));
+    }, async () => ok(repos()));
 
     server.registerTool("get", {
         description: "Fetch one record's current version live from Fangorn (chain + IPFS), by the publisher, repo and id a search returned.",

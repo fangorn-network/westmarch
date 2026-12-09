@@ -98,12 +98,18 @@ export const BASE = {
     },
     repos: {
         name: "repos",
-        description: "Every repo in the index: publisher, repo name, and how many records it holds.",
+        description: "Every repo in the index: publisher, repo name, how many records it holds, and how many of each record type (the names search's `type` filter takes).",
         inputSchema: { type: "object", properties: {} },
         async run(_, { index }) {
-            const counts = {};
-            for (const r of await index.rows()) counts[`${r.publisher}/${r.repo}`] = (counts[`${r.publisher}/${r.repo}`] ?? 0) + 1;
-            return Object.entries(counts).map(([k, records]) => ({ publisher: k.split("/")[0], repo: k.split("/")[1], records }));
+            const repos = new Map();
+            for (const r of await index.rows()) {
+                const k = `${r.publisher}/${r.repo}`, at = repos.get(k) ?? { publisher: r.publisher, repo: r.repo, records: 0, types: {} };
+                at.records++;
+                const type = r.type ?? "(none)";
+                at.types[type] = (at.types[type] ?? 0) + 1;
+                repos.set(k, at);
+            }
+            return [...repos.values()];
         },
     },
     get: {

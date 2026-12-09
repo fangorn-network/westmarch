@@ -80,11 +80,13 @@ const STOP = new Set(("the and for with that this from are was were has have had
     "they what which who will can all any one two more most other some such only also over each about when where how out use used using " +
     "true false null none http https www com org net html json yes per via get set new").split(" "));
 
-/** The words of a record's text (src/embed/local.js textOf: "key.path: value" lines), values only, as a set. */
+// A `key.path: ` at the start of a line of embedText's leaves. Lowercase-first, so a summary's "Wisconsin: …" keeps its word.
+const KEY = /^[a-z_$][\w.$-]*: /;
+/** The words of a record's text (src/embed/local.js embedText: a summary, or "key.path: value" lines), values only, as a set. */
 export function wordsOf(text) {
     const out = new Set();
     for (const line of String(text ?? "").split("\n")) {
-        const value = line.replace(/^[\w.$-]+: /, "");
+        const value = line.replace(KEY, "");
         for (const w of value.toLowerCase().match(/[\p{L}\p{N}][\p{L}\p{N}_-]*/gu) ?? [])
             if (/^\p{L}/u.test(w) && w.length >= 3 && w.length <= 24 && !STOP.has(w) && !/^(baf[a-z0-9]+|qm[a-z0-9]+)$/.test(w)) out.add(w);
     }
@@ -97,7 +99,7 @@ export function labelOf(payload, text = "") {
         const v = payload?.[k];
         if (typeof v === "string" && v.trim()) return v.trim().slice(0, 120);
     }
-    return String(text).split("\n").find((l) => l.trim())?.replace(/^[\w.$-]+: /, "").slice(0, 120) ?? "";
+    return String(text).split("\n").find((l) => l.trim())?.replace(KEY, "").slice(0, 120) ?? "";
 }
 
 const b64 = (bytes) => btoa(String.fromCharCode(...bytes));

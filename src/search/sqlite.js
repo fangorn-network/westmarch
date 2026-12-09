@@ -2,13 +2,13 @@
 // record, with a vector and a full-text entry each. It is the stitcher's store and its lens at once, so
 // the stitch and the rows it stands for are written in ONE transaction: the file is never half a step ahead.
 //
-//   meta(k, v)          'stitch' → { stitch, root, patterns }, 'embedder' → the embedder's id
+//   meta(k, v)          'stitch' → { stitch, root, patterns }, 'embedder' → the embedder's id, 'text' → TEXT_VERSION
 //   records             (publisher, repo, id) → cid, type, payload (JSON), text, vec (float32 blob)
-//   fts                 full-text over records.text, kept in step by triggers
+//   fts                 full-text over records.text (porter-stemmed), kept in step by triggers
 
 import { DatabaseSync } from "node:sqlite";
-import { textOf } from "../embed/local.js";
-import { lexicalTerms, fuseRanks } from "./ranking.js";
+import { embedText, TEXT_VERSION } from "../embed/local.js";
+import { lexicalTerms, fuseScores } from "./ranking.js";
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
@@ -16,7 +16,7 @@ CREATE TABLE IF NOT EXISTS records (
     publisher TEXT NOT NULL, repo TEXT NOT NULL, id TEXT NOT NULL,
     cid TEXT NOT NULL, type TEXT, payload TEXT NOT NULL, text TEXT NOT NULL, vec BLOB NOT NULL,
     PRIMARY KEY (publisher, repo, id));
-CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(text, content='records', content_rowid='rowid');
+CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(text, content='records', content_rowid='rowid', tokenize='porter unicode61');
 CREATE TRIGGER IF NOT EXISTS records_ai AFTER INSERT ON records BEGIN
     INSERT INTO fts(rowid, text) VALUES (new.rowid, new.text); END;
 CREATE TRIGGER IF NOT EXISTS records_ad AFTER DELETE ON records BEGIN
@@ -49,6 +49,12 @@ export function sqliteIndex({ path = ":memory:", fangorn, embedder }) {
         db.close();
         throw new Error(`${path} was embedded by ${json(was)}, not ${json(embedder.id)}: use a new file`);
     }
+    // Vectors of text made another way (before embedText) aren't comparable with new ones, and its fts isn't stemmed.
+    const text = getMeta("text") ?? 1;
+    if (was && text !== TEXT_VERSION) {
+        db.close();
+        throw new Error(`${path} was indexed from an older record text (${text}, now ${TEXT_VERSION}): use a new file`);
+    }
 
     const upsert = db.prepare(`INSERT INTO records (publisher, repo, id, cid, type, payload, text, vec) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT (publisher, repo, id) DO UPDATE SET
@@ -77,6 +83,7 @@ export function sqliteIndex({ path = ":memory:", fangorn, embedder }) {
                 }
                 setMeta.run("stitch", json(it));
                 setMeta.run("embedder", json(embedder.id));
+                setMeta.run("text", json(TEXT_VERSION));
             });
             pending = [];
         },
@@ -89,7 +96,7 @@ export function sqliteIndex({ path = ":memory:", fangorn, embedder }) {
             for (const { publisher, repo, from, to } of changes) {
                 const p = publisher.toLowerCase();
                 const { puts, deletes } = await fangorn.engine.repoDiff(from, to);
-                const texts = puts.map((r) => textOf(r.payload));
+                const texts = puts.map((r) => embedText(r.payload));
                 const vecs = puts.length ? await embedder.embed(texts) : [];
                 for (const id of deletes) staged.push({ publisher: p, repo, id });
                 puts.forEach((r, i) => staged.push({ publisher: p, repo, id: r.id, cid: r.cid, type: r.type ?? null,
@@ -111,23 +118,26 @@ export function sqliteIndex({ path = ":memory:", fangorn, embedder }) {
         if (type) { where.push("r.type = ?"); args.push(type); }
         const and = where.map((w) => ` AND ${w}`).join("");
         const pool = Math.max(k, 50); // candidates per ranking, before fusion
-        const lists = [];
+        let cosines = [], lexical = [];
 
         if (mode !== "lexical") {
             // ponytail: brute force over every (filtered) vector, fine to ~100k rows; sqlite-vec (db.loadExtension) past that
             const q = await embedder.query(query);
             const rows = db.prepare(`SELECT rowid, vec FROM records r WHERE 1 = 1${and}`).all(...args);
-            lists.push(rows.map((r) => ({ rowid: r.rowid, s: cosine(q, unpack(r.vec)) }))
-                .sort((a, b) => b.s - a.s).slice(0, pool).map((r) => r.rowid));
+            cosines = rows.map((r) => ({ rowid: r.rowid, score: cosine(q, unpack(r.vec)) })).sort((a, b) => b.score - a.score);
         }
         if (mode !== "semantic") {
             // every word as a quoted phrase, OR'd: user text never reaches FTS syntax
             const terms = lexicalTerms(query);
-            lists.push(!terms ? [] : db.prepare(`SELECT r.rowid FROM fts JOIN records r ON r.rowid = fts.rowid
-                WHERE fts MATCH ?${and} ORDER BY bm25(fts) LIMIT ?`).all(terms, ...args, pool).map((r) => r.rowid));
+            lexical = !terms ? [] : db.prepare(`SELECT r.rowid, -bm25(fts) AS score FROM fts JOIN records r ON r.rowid = fts.rowid
+                WHERE fts MATCH ?${and} ORDER BY score DESC LIMIT ?`).all(terms, ...args, pool);
         }
+        // Hybrid: the top `pool` by meaning plus every word match, each scored on both (fuseScores).
+        const words = new Set(lexical.map((r) => r.rowid));
+        const ranked = mode === "lexical" ? lexical : mode === "semantic" ? cosines.slice(0, pool)
+            : fuseScores(cosines.filter((r, i) => i < pool || words.has(r.rowid)), lexical);
 
-        return fuseRanks(lists.map((list) => list.map((rowid) => ({ rowid })))).slice(0, k).map(({ rowid, score }) => {
+        return ranked.slice(0, k).map(({ rowid, score }) => {
             const r = byRowid.get(rowid);
             return { publisher: r.publisher, repo: r.repo, id: r.id, cid: r.cid, type: r.type, payload: JSON.parse(r.payload), score };
         });
