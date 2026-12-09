@@ -4,8 +4,8 @@
 // embed costs nothing but a retry, and rows seeded from elsewhere get vectors from this runtime only.
 
 import { stitchFilter } from "@fangorn-network/sdk";
-import { textOf } from "../embed/local.js";
-import { lexicalTerms, fuseRanks } from "./ranking.js";
+import { embedText, TEXT_VERSION } from "../embed/local.js";
+import { lexicalTerms, fuseScores } from "./ranking.js";
 import { gateFor } from "../core/validate.js";
 import { fit, tally, labelOf, SAMPLE } from "./centroids.js";
 
@@ -19,19 +19,25 @@ CREATE TABLE IF NOT EXISTS verdicts (
     publisher TEXT NOT NULL, repo TEXT NOT NULL, id TEXT NOT NULL,
     cid TEXT NOT NULL, checker TEXT NOT NULL, reason TEXT,
     PRIMARY KEY (publisher, repo, id));
-CREATE VIRTUAL TABLE IF NOT EXISTS record_fts USING fts5(text);
-CREATE TRIGGER IF NOT EXISTS record_fts_ai AFTER INSERT ON records BEGIN
-    INSERT INTO record_fts(rowid, text) VALUES (new.rowid, coalesce(new.payload ->> '$.text', new.text)); END;
-CREATE TRIGGER IF NOT EXISTS record_fts_ad AFTER DELETE ON records BEGIN
-    DELETE FROM record_fts WHERE rowid = old.rowid; END;
-CREATE TRIGGER IF NOT EXISTS record_fts_au AFTER UPDATE OF text, payload ON records BEGIN
-    DELETE FROM record_fts WHERE rowid = old.rowid;
-    INSERT INTO record_fts(rowid, text) VALUES (new.rowid, coalesce(new.payload ->> '$.text', new.text)); END;
-INSERT INTO record_fts(rowid, text)
+DROP TRIGGER IF EXISTS record_fts_ai;
+DROP TRIGGER IF EXISTS record_fts_ad;
+DROP TRIGGER IF EXISTS record_fts_au;
+DROP TABLE IF EXISTS record_fts;
+CREATE VIRTUAL TABLE IF NOT EXISTS record_words USING fts5(text, tokenize = 'porter unicode61');
+CREATE TRIGGER IF NOT EXISTS record_words_ai AFTER INSERT ON records BEGIN
+    INSERT INTO record_words(rowid, text) VALUES (new.rowid, coalesce(new.payload ->> '$.text', new.text)); END;
+CREATE TRIGGER IF NOT EXISTS record_words_ad AFTER DELETE ON records BEGIN
+    DELETE FROM record_words WHERE rowid = old.rowid; END;
+CREATE TRIGGER IF NOT EXISTS record_words_au AFTER UPDATE OF text, payload ON records BEGIN
+    DELETE FROM record_words WHERE rowid = old.rowid;
+    INSERT INTO record_words(rowid, text) VALUES (new.rowid, coalesce(new.payload ->> '$.text', new.text)); END;
+INSERT INTO record_words(rowid, text)
     SELECT rowid, coalesce(payload ->> '$.text', text) FROM records
-    WHERE NOT EXISTS (SELECT 1 FROM meta WHERE k = 'record_fts_v1')
-      AND NOT EXISTS (SELECT 1 FROM record_fts WHERE record_fts.rowid = records.rowid);
-INSERT OR IGNORE INTO meta(k, v) VALUES ('record_fts_v1', 'true');`;
+    WHERE NOT EXISTS (SELECT 1 FROM meta WHERE k = 'record_words_v1')
+      AND NOT EXISTS (SELECT 1 FROM record_words WHERE record_words.rowid = records.rowid);
+INSERT OR IGNORE INTO meta(k, v) VALUES ('record_words_v1', 'true');`;
+// Full-text search is record_words: porter-stemmed, so "hurricanes" finds "hurricane" and "mines" finds "mine". It
+// replaced record_fts (unstemmed), which the DROPs above remove once; a schema run builds record_words from the rows.
 
 const json = (v) => JSON.stringify(v, (_, x) => (typeof x === "bigint" ? x.toString() : x));
 const cosine = (q, v) => { let d = 0, a = 0, b = 0; for (let i = 0; i < q.length; i++) { d += q[i] * v[i]; a += q[i] * q[i]; b += v[i] * v[i]; } return a && b ? d / Math.sqrt(a * b) : 0; };
@@ -211,7 +217,7 @@ export function d1Index({ db, fangorn, gate = null, perRun = CHANGES_PER_RUN, op
                 }
                 if (puts.length) for (const r of await engine.getRecords(puts, engine.hexToRootCid(to))) {
                     const payload = open ? await open(p, repo, r.id, r.payload) : r.payload;
-                    staged.push({ publisher: p, repo, id: r.id, cid: r.cid, type: r.type ?? null, payload: json(payload), text: textOf(payload) });
+                    staged.push({ publisher: p, repo, id: r.id, cid: r.cid, type: r.type ?? null, payload: json(payload), text: embedText(payload) });
                 }
                 if (at) break;
                 done.push(key);
@@ -289,6 +295,26 @@ export function d1Index({ db, fangorn, gate = null, perRun = CHANGES_PER_RUN, op
                 ON v.publisher = records.publisher AND v.repo = records.repo AND v.id = records.id AND v.cid = records.cid AND v.checker = ${checker}
                 WHERE v.reason IS NOT NULL ORDER BY records.publisher, records.repo, records.id`).bind(...checkerArgs).all();
             return results;
+        },
+
+        /**
+         * Brings rows indexed before embedText (TEXT_VERSION) up to date, up to `max` rows a run: each row's text is made
+         * again, and where it changed, its vector is cleared for embedMissing to make again. → how many changed.
+         */
+        async retext(max = 2000) {
+            const at = (await getMeta("retext")) ?? { version: TEXT_VERSION, after: 0 };
+            if (at.version === TEXT_VERSION && at.after === null) return 0;
+            const after = at.version === TEXT_VERSION ? at.after : 0;
+            const { results } = await db.prepare("SELECT rowid, payload, text FROM records WHERE rowid > ? ORDER BY rowid LIMIT ?").bind(after, max).all();
+            const ops = [];
+            for (const r of results) {
+                const text = embedText(JSON.parse(r.payload));
+                if (text !== r.text) ops.push(db.prepare("UPDATE records SET text = ?, vec = NULL WHERE rowid = ?").bind(text, r.rowid));
+            }
+            const changed = ops.length;
+            ops.push(setMeta("retext", { version: TEXT_VERSION, after: results.length < max ? null : results.at(-1).rowid }));
+            await db.batch(ops);
+            return changed;
         },
 
         /** Rewrites up to `max` vectors still stored as JSON text into int8 BLOBs. → how many. */
@@ -371,13 +397,22 @@ export function d1Index({ db, fangorn, gate = null, perRun = CHANGES_PER_RUN, op
             }
             const terms = mode === "semantic" ? "" : lexicalTerms(keywords);
             if (terms) {
-                const { results } = await db.prepare(`SELECT records.rowid, -bm25(record_fts) AS score
-                    FROM record_fts JOIN records ON records.rowid = record_fts.rowid
-                    WHERE record_fts MATCH ? AND ${where} ORDER BY score DESC, records.rowid LIMIT ?`)
+                const { results } = await db.prepare(`SELECT records.rowid, -bm25(record_words) AS score
+                    FROM record_words JOIN records ON records.rowid = record_words.rowid
+                    WHERE record_words MATCH ? AND ${where} ORDER BY score DESC, records.rowid LIMIT ?`)
                     .bind(terms, ...params, pool).all();
                 lexical = results;
             }
-            const top = (mode === "hybrid" ? fuseRanks([semantic, lexical]) : mode === "lexical" ? lexical : semantic).slice(0, k);
+            if (mode === "hybrid" && q) {
+                // The word matches the meaning list missed get their cosine too, so each candidate is scored on both.
+                const have = new Set(semantic.map((r) => r.rowid)), missed = lexical.map((r) => r.rowid).filter((id) => !have.has(id));
+                for (let i = 0; i < missed.length; i += IDS_PER_QUERY) {
+                    const ids = missed.slice(i, i + IDS_PER_QUERY);
+                    const { results } = await db.prepare(`SELECT rowid, vec FROM records WHERE vec IS NOT NULL AND rowid IN (${ids.map(() => "?").join(", ")})`).bind(...ids).all();
+                    for (const r of results) semantic.push({ rowid: r.rowid, score: cosine(q, unpack(r.vec)) });
+                }
+            }
+            const top = (mode === "hybrid" ? fuseScores(semantic, lexical) : mode === "lexical" ? lexical : semantic).slice(0, k);
             if (!top.length) return [];
             const { results } = await db.prepare(`SELECT rowid, publisher, repo, id, cid, type, payload FROM records
                 WHERE rowid IN (${top.map(() => "?").join(", ")}) AND ${where}`)

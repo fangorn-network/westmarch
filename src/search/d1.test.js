@@ -186,7 +186,7 @@ test("d1 deploy schema backfills existing records once and hybrid search merges 
     const embedder = fakeEmbedder();
     await index.embedMissing(embedder.embed);
     expect(await index.search(await embedder.query("elevator"), { ...opts, mode: "hybrid" }))
-        .toMatchObject([{ id: "dream", score: 2 / 61 }]);
+        .toMatchObject([{ id: "dream", score: 0.4 }]); // the only word match; its cosine to this query is 0
 });
 
 test("d1: a follow change keeps the records it already held for repos it still follows, drops the rest", async () => {
@@ -211,4 +211,59 @@ test("d1: a follow change keeps the records it already held for repos it still f
     expect(await ids(await run(["pinball", "arcade", "darts"]))).toEqual(["arcade/t", "darts/d", "pinball/p"]);
     // dropping a repo removes its rows
     expect(await ids(await run(["pinball", "arcade"]))).toEqual(["arcade/t", "pinball/p"]);
+});
+
+test("d1: full-text search is stemmed, and a schema run moves an index off the unstemmed table once", async () => {
+    const db = await d1Shim();
+    // an index from before: the old unstemmed record_fts and its triggers, with rows in it
+    await db.exec(SCHEMA.slice(0, SCHEMA.indexOf("DROP TRIGGER")) + `
+        CREATE VIRTUAL TABLE record_fts USING fts5(text);
+        CREATE TRIGGER record_fts_ai AFTER INSERT ON records BEGIN
+            INSERT INTO record_fts(rowid, text) VALUES (new.rowid, coalesce(new.payload ->> '$.text', new.text)); END;`);
+    const insert = db.prepare("INSERT INTO records (publisher, repo, id, cid, type, payload, text) VALUES ('p', 'r', ?, 'c', ?, ?, ?)");
+    await insert.bind("katrina", "event", JSON.stringify({ text: "Hurricane Katrina: tropical cyclone" }), "x").run();
+    await insert.bind("mine", "coal-mine", JSON.stringify({ text: "North Antelope Rochelle: surface coal mine" }), "x").run();
+    await db.exec(SCHEMA);
+    await db.exec(SCHEMA);
+    const index = d1Index({ db }), words = async (keywords) => (await index.search(null, { mode: "lexical", keywords })).map((h) => h.id);
+    expect(await words("hurricanes")).toEqual(["katrina"]); // plural finds singular
+    expect(await words("coal mines")).toEqual(["mine"]);
+    expect((await db.prepare("SELECT name FROM sqlite_master WHERE name LIKE 'record_fts%'").all()).results).toEqual([]); // the old table and its trigger are gone
+    // rows written after the move are found too, stemmed
+    await insert.bind("drought", "event", JSON.stringify({ text: "Southern droughts and heat" }), "x").run();
+    expect(await words("drought")).toEqual(["drought"]);
+});
+
+test("d1: retext makes each old row's text again, clearing the vector only where it changed, a page a run", async () => {
+    const db = await d1Shim();
+    await db.exec(SCHEMA);
+    const index = d1Index({ db }), embedder = fakeEmbedder();
+    const insert = db.prepare("INSERT INTO records (publisher, repo, id, cid, type, payload, text) VALUES ('p', 'r', ?, 'c', 't', ?, ?)");
+    // old rows: text was every leaf; one already matches what embedText makes
+    await insert.bind("a", JSON.stringify({ name: "lamp", text: "a lamp" }), "name: lamp\ntext: a lamp").run();
+    await insert.bind("b", JSON.stringify({ name: "rug", text: "a rug" }), "name: rug\ntext: a rug").run();
+    await insert.bind("c", JSON.stringify({ text: "a chair" }), "a chair").run();
+    expect(await index.embedMissing(embedder.embed)).toBe(3);
+    expect(await index.retext(2)).toBe(2);  // a and b changed: their vectors go
+    expect(await index.retext(2)).toBe(0);  // c was already right, and that's the last page
+    expect(await index.retext(2)).toBe(0);  // done: nothing read again
+    const rows = (await db.prepare("SELECT id, text, vec IS NULL AS cleared FROM records ORDER BY id").all()).results;
+    expect(rows).toEqual([{ id: "a", text: "a lamp", cleared: 1 }, { id: "b", text: "a rug", cleared: 1 }, { id: "c", text: "a chair", cleared: 0 }]);
+    expect(await index.embedMissing(embedder.embed)).toBe(2);
+    expect(embedder.seen.slice(-2)).toEqual(["a lamp", "a rug"]); // embedded again from the new text
+});
+
+test("d1 hybrid: a word match the meaning list missed is scored on both, and one far ahead on words stays ahead", async () => {
+    const db = await d1Shim();
+    await db.exec(SCHEMA);
+    const index = d1Index({ db }), embedder = fakeEmbedder();
+    const insert = db.prepare("INSERT INTO records (publisher, repo, id, cid, type, payload, text) VALUES ('p', 'r', ?, 'c', 't', ?, ?)");
+    // 60 lamps sit at the top by meaning; the one record that names "brass" is further down, so outside a 50-row meaning list
+    for (let i = 0; i < 60; i++) await insert.bind(`lamp-${i}`, JSON.stringify({ text: "lamp" }), "lamp").run();
+    await insert.bind("brass", JSON.stringify({ text: "brass lamp light rug" }), "brass lamp light rug").run();
+    await index.embedMissing(embedder.embed, 100);
+    const q = await embedder.query("lamp");
+    expect((await index.search(q, { k: 50 })).map((h) => h.id)).not.toContain("brass");
+    const [top] = await index.search(q, { mode: "hybrid", keywords: "brass lamp", k: 5 });
+    expect(top).toMatchObject({ id: "brass" });
 });

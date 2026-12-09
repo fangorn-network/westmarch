@@ -28,7 +28,7 @@ test("publish, index, and an agent finds and fetches it", async () => {
     expect((await agent.listTools()).tools.map((t) => t.name).sort()).toEqual(["get", "repos", "search"]);
 
     // what's here
-    expect((await call(agent, "repos", {})).data).toEqual([{ publisher: alice.getAddress().toLowerCase(), repo: "shop", records: 1 }]);
+    expect((await call(agent, "repos", {})).data).toEqual([{ publisher: alice.getAddress().toLowerCase(), repo: "shop", records: 1, types: { item: 1 } }]);
 
     // found by words
     const [hit] = (await call(agent, "search", { query: "OAK-1" })).data;
