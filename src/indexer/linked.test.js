@@ -32,6 +32,8 @@ const app = { name: "music", tools: [
     { name: "search", description: "tracks by mood", inputSchema: { type: "object", properties: { query: { type: "string" } } }, run: (a) => [{ id: "t1", mood: a.query }] },
     { name: "big", description: "too much", inputSchema: { type: "object" }, run: () => "x".repeat(MAX_CHARS + 1) },
     { name: "boom", description: "fails", inputSchema: { type: "object" }, run: () => { throw new Error("no such mood"); } },
+    { name: "publish", description: "writes", inputSchema: { type: "object" }, run: () => "written" },
+    { name: "tag", description: "writes too", inputSchema: { type: "object" }, annotations: { readOnlyHint: false }, run: () => "tagged" },
 ] };
 const stateless = async (init) => new Response(JSON.stringify(await mcpCall(app, JSON.parse(init.body))), { headers: { "content-type": "application/json" } });
 
@@ -40,7 +42,8 @@ test("tools and call: a linked index's tools, used from the repos index, forward
 
     const listed = await tool("tools", { publisher: P, repo: "music" });
     expect(listed.via).toEqual({ publisher: P, repo: "music", endpoint: "https://music.example/mcp" });
-    expect(listed.tools.map((t) => t.name)).toEqual(["search", "gist", "repos", "get", "big", "boom"]);
+    expect(listed.tools.map((t) => t.name)).toEqual(["search", "gist", "repos", "get", "big", "boom"]); // writes left out
+    expect(listed.omitted).toMatch(/^publish, tag: writes/);
     expect(listed.tools[0]).toEqual({ name: "search", description: "tracks by mood", inputSchema: app.tools[0].inputSchema });
 
     sent.length = 0;

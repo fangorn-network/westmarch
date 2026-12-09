@@ -29,17 +29,29 @@ test("the Worker's MCP: base tools on any index, and an app's tools added or rep
     expect((await call(ctx, "tools/list")).tools[0].run).toBeUndefined();
     expect(await mcpCall(ctx, { jsonrpc: "2.0", method: "notifications/initialized" })).toBeNull();
 
-    const [hit] = await tool(ctx, "search", { query: "furniture", k: 1 });
-    expect(hit).toMatchObject({ payload: { title: expect.any(String) } });
-    expect((await tool(ctx, "search", { query: "x", type: "memo" })).map((h) => h.id)).toEqual(["u"]);
+    // search: a line each, grouped by publisher and repo; `full` for whole records
+    const [group] = await tool(ctx, "search", { query: "furniture", k: 1 });
+    expect(group).toMatchObject({ publisher: alice.getAddress().toLowerCase(), repo: "notes", hits: [{ id: expect.any(String), text: expect.any(String), score: expect.any(Number) }] });
+    expect(group.hits[0]).not.toHaveProperty("payload");
+    expect(group.hits[0]).not.toHaveProperty("cid");
+    expect((await tool(ctx, "search", { query: "x", type: "memo" }))[0].hits.map((h) => h.id)).toEqual(["u"]);
+    expect((await tool(ctx, "search", { query: "x", type: "memo" }))[0].hits[0].text).toBe("chair");
+    const [whole] = await tool(ctx, "search", { query: "furniture", k: 1, full: true });
+    expect(whole).toMatchObject({ payload: { title: expect.any(String) }, cid: expect.any(String) });
     const lexical = { ...ctx, query: () => { throw new Error("lexical mode should skip embeddings"); } };
-    expect(await tool(lexical, "search", { query: "furniture", keywords: "chair", mode: "lexical" }))
+    expect(await tool(lexical, "search", { query: "furniture", keywords: "chair", mode: "lexical", full: true }))
         .toMatchObject([{ id: "u", cid: expect.any(String) }]);
     expect(await tool(ctx, "repos", {})).toEqual([{ publisher: alice.getAddress().toLowerCase(), repo: "notes", records: 2 }]);
     const t = await tool(ctx, "get", { publisher: alice.getAddress(), repo: "notes", id: "t" });
     expect(t).toMatchObject({ id: "t", url: `https://gw/ipfs/${src}` });
     expect(t.file).toBeUndefined(); // no mime, but not JSON: the url only
     expect((await call(ctx, "tools/call", { name: "get", arguments: { publisher: alice.getAddress(), repo: "notes", id: "nope" } })).isError).toBe(true);
+    // several at once: each its own record, or why not
+    const many = await tool(ctx, "get", { publisher: alice.getAddress(), repo: "notes", ids: ["u", "t", "nope"] });
+    expect(many.map((r) => r.id)).toEqual(["u", "t", "nope"]);
+    expect(many[0].payload.title).toBe("chair");
+    expect(many[2].error).toEqual(expect.any(String));
+    expect((await call(ctx, "tools/call", { name: "get", arguments: { publisher: alice.getAddress(), repo: "notes" } })).content[0].text).toMatch(/needs id/);
     // a gated app: get serves a version only once it passed
     const gated = { ...ctx, index: { ...ctx.index, allows: async (p, r, id) => id !== "t" } };
     const refused = await call(gated, "tools/call", { name: "get", arguments: { publisher: alice.getAddress(), repo: "notes", id: "t" } });

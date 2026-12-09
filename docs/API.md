@@ -271,7 +271,7 @@ MCP over streamable HTTP, stateless: one JSON-RPC 2.0 message per POST, answered
 
 #### Tool `search`
 
-Records ranked by relevance, as [`GET /search`](#get-search). When `Config.types` is set, `type` is an enum of its keys and the description lists what each one is.
+Records ranked by relevance, as [`GET /search`](#get-search), but by default a line each, so an agent can pick a hit without paying for every payload: hits grouped by publisher and repo (the group holding the best hit first), each `{ id, type?, text, score }`. `text` is the payload's own `text`, else its `title`, `name` or `description`, else the payload as JSON, cut to 300 characters; `score` is rounded to 3 places. `get` (with `ids` for several) reads the whole records; `full: true` returns them here instead. When `Config.types` is set, `type` is an enum of its keys and the description lists what each one is.
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
@@ -280,8 +280,9 @@ Records ranked by relevance, as [`GET /search`](#get-search). When `Config.types
 | `k` | integer | no | How many results, 1–50, default `10` |
 | `mode` | string | no | `hybrid` (default), `semantic`, or `lexical` |
 | `keywords` | string | no | Focused words for the lexical ranking. Defaults to `query` |
+| `full` | boolean | no | Whole records, as `GET /search` returns them |
 
-**Result:** [`Hit`](#hit)`[]`
+**Result:** `{ publisher: string, repo: string, hits: { id: string, type?: string, text: string, score: number }[] }[]`, or with `full`, [`Hit`](#hit)`[]`
 
 #### Tool `gist`
 
@@ -307,9 +308,10 @@ One record's current version, read live from Fangorn, so it can be newer than th
 |---|---|---|---|
 | `publisher` | string | yes | The publisher's 0x address |
 | `repo` | string | yes | |
-| `id` | string | yes | |
+| `id` | string | one of `id`, `ids` | |
+| `ids` | string[] | one of `id`, `ids` | Up to 20 ids of this repo, read at once |
 
-**Result:** [`Record`](#record)
+**Result:** [`Record`](#record); with `ids`, one per id, in order, where one that can't be read is `{ id, error }`
 
 #### Tool `publish`
 
@@ -343,7 +345,7 @@ The Worker's `CONFIG` var. In the ops repo, one `apps.json` entry per app, with 
 | `grantPerDay` | integer | no | The daily signature cap the connect link asks each person to approve (fangorn.network's default: 100, up to 10,000) |
 | `name` | string | no | Shown to agents and on the connect page |
 | `instructions` | string | no | Told to agents at MCP `initialize`. `{gateway}` is replaced with the network's IPFS gateway |
-| `index` | string | no | `"repos"`: index repos, not records: one row per repo (head and agent card). A repo whose card names an MCP server with a `gist` tool (its `mcp` extension param, an ERC-8004 `MCP` service, or an A2A additional interface with transport `MCP`) is also listed by what that app holds: two minutes after a move of the repo's head the index asks for the gist (8 s timeout, at most 1 MiB read, 200k-character cap), and again 2, 4, 8 … minutes apart, 8 asks in all, while the app still answers with the gist it had or with none. It keeps the clusters' sizes, terms, types and exemplar labels, and matches `find` against them. A card that names another server, or none, drops the gist. `find` rows then carry `records` and `holds`, and `repo` carries `gist`. MCP tools become `find`, `repo`, `read`, plus `tools` and `call`, which forward to the MCP server a repo's card names (https only, no caller credentials, one hop, 25 s timeout, 60k-character cap), and `GET /repos?q=&publisher=&k=` returns `{ stitch, repos }`. With `follow: ["*"]`, Fangorn's registry. Don't combine with `publishView` and `"*"` (each publish moves the root again) |
+| `index` | string | no | `"repos"`: index repos, not records: one row per repo (head and agent card). A repo whose card names an MCP server with a `gist` tool (its `mcp` extension param, an ERC-8004 `MCP` service, or an A2A additional interface with transport `MCP`) is also listed by what that app holds: two minutes after a move of the repo's head the index asks for the gist (8 s timeout, at most 1 MiB read, 200k-character cap), and again 2, 4, 8 … minutes apart, 8 asks in all, while the app still answers with the gist it had or with none. It keeps the clusters' sizes, terms, types and exemplar labels, and matches `find` against them. A card that names another server, or none, drops the gist. `find` rows then carry `records` and `holds`, and `repo` carries `gist`. MCP tools become `find`, `repo`, `read` (with an id, the record; without, a page of `{ id, type?, text }` lines, 20 from `offset` by default, `limit` up to 100, and `next` while there are more), plus `tools` (leaving out tools that write, `publish` or any with `readOnlyHint: false`, which a forwarded call can't use, and naming them in `omitted`) and `call`, which forward to the MCP server a repo's card names (https only, no caller credentials, one hop, 25 s timeout, 60k-character cap), and `GET /repos?q=&publisher=&k=` returns `{ stitch, repos }`. With `follow: ["*"]`, Fangorn's registry. Don't combine with `publishView` and `"*"` (each publish moves the root again) |
 | `types` | object | no | `{ "<type>": "<what a record of this type is>" }`, or `{ "<type>": { "description", "schema"?, "rules"? } }`: that type's own checks, run after the base `schema` and `rules`. Documents `type` in `search` and `publish`; when set, `publish` refuses any other type, and so does the index when the app has any checks |
 | `schema` | object \| string | no | The base: a JSON Schema (2020-12) every payload must match, whatever its type, inline or as its CID (inlined at deploy). A type's `schema` takes the same forms |
 | `rules` | rule \| rule[] | no | The base checks, run on every record. A rule is `{ "check": "<publisher>/<repo>/<id>", "with": { …params } }`, or a bundle's CID. A type's `rules` take the same form and run after these. See [Checks](#checks) |

@@ -290,7 +290,7 @@ export function indexer({ name, instructions, tools = [] } = {}) {
                 const q = url.searchParams.get("q")?.trim();
                 if (!q) return json([]);
                 const query = async (text) => (await encode(env, QUERY)([text]))[0];
-                const args = { query: q };
+                const args = { query: q, full: true }; // the HTTP route keeps whole records; MCP's search sends a line each
                 for (const key of ["k", "type", "mode", "keywords"])
                     if (url.searchParams.has(key)) args[key] = url.searchParams.get(key);
                 return json(await BASE.search.run(args, { index, query }));

@@ -70,6 +70,12 @@ test("repos: every repo of every publisher, cards kept only when they speak for 
         expect((await call("find", { query: "notes" }))[0].repo).toBe("field-notes");
         expect((await call("repo", { publisher: alice.getAddress(), repo: "shop" })).card.description).toBe("Lamps now too");
         expect((await call("read", { publisher: alice.getAddress(), repo: "shop", id: "lamp" })).payload.name).toBe("lamp");
+        const listing = await call("read", { publisher: alice.getAddress(), repo: "shop" });
+        expect(listing.records.find((r) => r.id === "lamp")).toMatchObject({ text: "lamp" });
+        expect(listing.records[0]).not.toHaveProperty("payload");
+        const one = await call("read", { publisher: alice.getAddress(), repo: "shop", limit: 1 });
+        expect([one.records.length, one.offset]).toEqual([1, 0]);
+        if (one.total > 1) expect(one.next).toBe(1);
     } finally { globalThis.fetch = realFetch; }
 
     expect(textOf("field-notes", null)).toBe("field notes");
