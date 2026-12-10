@@ -108,12 +108,13 @@ export function manifest(config, { origin, gateway, name, paywall, fangorn = FAN
  * Worker passes none. An update with more than `perRun` changes is split over several runs (see `cursor` in src/search/d1.js).
  * `force` restitches without first asking the chain, by repo name, whether a followed repo moved: the caller already
  * knows one did (the pool's watcher saw it, src/pool/watcher.js), and that filtered log read can lag the one that saw it.
- * `atLeast` is the block it was seen at: an RPC whose head is short of it would restitch without it, so `force` waits
- * for the head to reach it (`lagging`), and the rest of the run goes on.
+ * `atLeast` is the block it was seen at: an RPC whose head is short of it would restitch without the move, so until the
+ * head reaches it `force` is set aside (the usual gate still runs) and the run returns `lagging`; the rest goes on.
  *
- * → { next }: when this index next has work without a repo moving. now() while a catch-up, a split update, embedding
- * or checking is left over; the time a held-back gist is due; else null. `lagging`: `force` waited for `atLeast`. A cron ignores
- * both; the pool runs the app again then, and keeps its wake while it lags (src/pool/app.js). A repos index's cards and gists aren't counted: the pool doesn't run one.
+ * → { next, lagging }: `next` is when this index next has work without a repo moving: now() while a catch-up, a split
+ * update, embedding or checking is left over, or while `lagging`; the time a held-back gist is due; else null. A cron
+ * ignores both; the pool runs the app again at `next`, and keeps its wake while it lags (src/pool/app.js). A repos
+ * index's cards and gists aren't counted: the pool doesn't run one.
  */
 export async function update(env, log = console.log, { fangorn = fangornOf(env), step = FOLD_PER_RUN, perRun = CHANGES_PER_RUN, now = Date.now, force = false, atLeast = null } = {}) {
     const config = env.CONFIG, gate = await gatesOf(config), index = indexOf(env, fangorn, gate, perRun);

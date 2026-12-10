@@ -1,11 +1,11 @@
 // The pool's chain watcher: one Durable Object per network that reads the whole registry's update log once a minute and
 // wakes only the apps that follow a repo that moved (src/pool/directory.js followers). An app runs only when woken,
-// while it has work left, and on its BACKSTOP_EVERY backstop (src/pool/app.js), so the chain is read once a minute per
-// network, not per app.
+// while it has work left, and on its BACKSTOP_EVERY backstop (src/pool/app.js), so an idle app doesn't poll the chain:
+// it's read once a minute per network, not per app.
 //
 // A watcher is started by every run of an app on its network, by admin calls that put, resume or run one, and by
-// POST /_pool/watch (startWatcher: a no-op while it's running). Alarms outlive deploys, so this is what starts it after
-// the deploy that adds it, and what restarts one that stopped.
+// POST /_pool/watch (startWatcher: a no-op while it's running). Apps' alarms outlive deploys, so their runs are what
+// start it after the deploy that adds it, and what restart one that stopped.
 
 import { DurableObject } from "cloudflare:workers";
 import { ChainRegistry } from "@fangorn-network/sdk";
@@ -115,7 +115,8 @@ export class Watcher extends DurableObject {
                     if (queueAt == null || BigInt(e.t) > BigInt(queueAt)) queueAt = String(e.t);
                 }
                 const followers = moved.size ? await this.env.DIRECTORY.get(this.env.DIRECTORY.idFromName("directory")).followers(network, [...moved.values()]) : [];
-                // Apps that didn't wake go again with each read of the log: never holding up the next read.
+                // Apps whose wake failed (`retry`) go again with each read of the log, not in SOON: an app that keeps
+                // failing never holds up the next read.
                 queue = [...new Set([...followers, ...retry])];
                 retry = [];
                 // The next read starts MARGIN blocks back: remember what's in them.

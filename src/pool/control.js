@@ -36,7 +36,10 @@ export const metaOf = (config) => ({
     publishPerDay: config.publishPerDay ?? 0, priced: Boolean(config.x402),
 });
 
-/** A directory entry's (its meta's) follow patterns as `(publisher, repo) → boolean`: does it follow that repo? */
+/**
+ * A directory entry's (its meta's) follow patterns as `(publisher, repo) → boolean`: does it follow that repo? Never
+ * throws: an entry with bad patterns follows nothing, and doesn't break the scan over the others.
+ */
 export function followerOf(meta) {
     let filter;
     try { filter = stitchFilter(patternsOf(meta)); } catch { return () => false; }

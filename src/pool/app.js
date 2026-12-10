@@ -1,7 +1,7 @@
 // One app in the pool: a Durable Object holding its config, sealed gas key and SQLite index. It serves the indexer's
 // routes (src/indexer/) over that index, and runs the indexer's `update` on an alarm instead of a cron: when the
-// network's watcher wakes it (src/pool/watcher.js: a followed repo moved), when a run left work (no sooner than
-// RUN_EVERY ms), and otherwise every BACKSTOP_EVERY ms in case the watcher missed a move.
+// network's watcher wakes it (src/pool/watcher.js: a followed repo moved), when a run left work or failed (no
+// sooner than RUN_EVERY ms), and otherwise every BACKSTOP_EVERY ms in case the watcher missed a move.
 
 import { DurableObject } from "cloudflare:workers";
 import { indexer, update } from "../indexer/index.js";
@@ -113,7 +113,8 @@ export class App extends DurableObject {
         }
         const before = await this.ctx.storage.get("config");
         await this.ctx.storage.put({ name, config });
-        // A changed config runs now: no watcher wakes it for repos it newly follows that last moved before.
+        // A changed config runs now: no watcher wakes it for repos it newly follows that last moved before. Not a wake:
+        // update() restitches anyway when the follow patterns change.
         const changed = before != null && JSON.stringify(before) !== JSON.stringify(config);
         if (!(await this.ctx.storage.get("paused")) && (changed || (await this.ctx.storage.getAlarm()) == null)) await this.ctx.storage.setAlarm(Date.now());
         return this.status();
@@ -132,10 +133,10 @@ export class App extends DurableObject {
 
     /**
      * Runs now, unless removed or paused. A wake means a followed repo moved (the watcher saw it, or run() was called
-     * after a publish), so runs pass `force` (restitch without asking the chain) until one succeeds. `woken` counts
-     * wakes since the last successful run, so a run can tell whether another came while it was out. `at`: the block the
-     * watcher saw the move at (the latest kept, `wokenAt`); the wake stays until a run's RPC has reached it.
-     * → whether it will run.
+     * after a publish), so runs pass `force` (restitch without asking the chain) until the wake is cleared. `at`: the
+     * block the watcher saw the move at (`wokenAt` keeps the latest). `woken` counts wakes not yet cleared: a run
+     * clears them only if it succeeded, its RPC reached `wokenAt`, and `woken` didn't change while it was out (a wake
+     * that came mid-run would otherwise be lost). → whether it will run.
      */
     async wake(at) {
         if (!(await this.ctx.storage.get("config")) || (await this.ctx.storage.get("paused"))) return false;
@@ -240,8 +241,8 @@ export class App extends DurableObject {
         let ran = null;
         try {
             ran = await update(env, (m) => console.log(`${name}: ${m}`), { ...this.runOpts, ...(woken && { force: true, atLeast: wokenAt }) });
-            // Woken, not again while it ran, and its RPC reached the move: done with that wake. (A failed or lagging run
-            // keeps it: the retry restitches too.)
+            // Done with the wake unless another came in while it ran or its RPC lags `wokenAt`. (A failed run keeps it
+            // too: the next run is forced again.)
             if (woken && !ran.lagging && (await this.ctx.storage.get("woken")) === woken) await this.ctx.storage.delete(["woken", "wokenAt"]);
             await this.ctx.storage.put("lastRun", new Date().toISOString());
             await this.ctx.storage.delete("lastError");
@@ -258,8 +259,8 @@ export class App extends DurableObject {
             if ((await this.ctx.storage.get("config"))
                 && !(await this.ctx.storage.get("paused"))
             ) {
-                // A running alarm handler sees no alarm until one is set: one set while this run was out (a wake, a
-                // changed config, a resume) is kept if it's sooner.
+                // Inside a running alarm handler getAlarm() is null until something sets one, so an alarm here was set
+                // while this run was out (a wake, a changed config, a resume): kept if it's sooner.
                 const set = await this.ctx.storage.getAlarm(), next = this.nextRun(ran);
                 await this.ctx.storage.setAlarm(set != null ? Math.min(set, next) : next);
             }

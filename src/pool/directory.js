@@ -49,6 +49,6 @@ export class Directory extends DurableObject {
         }
         return out;
     }
-    // ponytail: reads and matches every entry per call (once a minute, only when something moved). Index exact
+    // ponytail: reads and matches every entry per call (once per watcher log read that saw a move). Index exact
     // publisher/repo follows in SQL when the directory grows into the tens of thousands.
 }

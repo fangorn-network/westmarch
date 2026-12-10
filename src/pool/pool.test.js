@@ -648,8 +648,8 @@ test("the watcher wakes only the apps whose repos moved; between wakes, apps run
     await shop.alarm();
     expect((await get(env, "https://shop.pool.test/view.json")).records.map((r) => r.id)).toEqual(["oak-table", "pine-chair"]);
     expect(await shop.ctx.storage.get("woken")).toBeUndefined();
-    // Its gist was just made, and is remade at most every CENTROIDS_EVERY (10 minutes): the next run is when it's due,
-    // then the backstop.
+    // Its gist, made by its first run moments ago, is remade at most every CENTROIDS_EVERY (10 minutes): the next run
+    // is when the new one is due, then the backstop.
     const gistDue = (await alarmsOf(env, "shop")).shop;
     expect(gistDue).toBeGreaterThan(5 * 60_000);
     expect(gistDue).toBeLessThanOrEqual(10 * 60_000);
