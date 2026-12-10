@@ -1,7 +1,7 @@
 // One app in the pool: a Durable Object holding its config, sealed gas key and SQLite index. It serves the indexer's
 // routes (src/indexer/) over that index, and runs the indexer's `update` on an alarm instead of a cron: when the
-// network's watcher wakes it (src/pool/watcher.js: a followed repo moved), every RUN_EVERY ms while it has work left,
-// and every BACKSTOP_EVERY ms in case the watcher missed something.
+// network's watcher wakes it (src/pool/watcher.js: a followed repo moved), when a run left work (no sooner than
+// RUN_EVERY ms), and otherwise every BACKSTOP_EVERY ms in case the watcher missed a move.
 
 import { DurableObject } from "cloudflare:workers";
 import { indexer, update } from "../indexer/index.js";
@@ -14,7 +14,7 @@ import { networkOf } from "../indexer/env.js";
 import { startWatcher } from "./watcher.js";
 
 const GAS_EVERY = 15 * 60_000;
-/** How often an app with nothing to do runs anyway: in case the watcher missed a move. */
+/** How often an app with nothing to do runs anyway, in case the watcher missed a move (env BACKSTOP_EVERY: ms). */
 export const BACKSTOP_EVERY = 6 * 60 * 60_000;
 
 const routes = indexer();
@@ -128,9 +128,10 @@ export class App extends DurableObject {
     }
 
     /**
-     * Runs now, unless removed or paused, and until a run succeeds, runs restitch without asking the chain first (a
-     * followed repo moved: the watcher saw it, or a publish went through this app). `woken` counts wakes since the
-     * last run that succeeded, so a run sees whether another came while it was out. → whether it will run.
+     * Runs now, unless removed or paused. A wake means a followed repo moved (the watcher saw it, or run() was called
+     * after a publish), so runs pass `force` (restitch without asking the chain) until one succeeds. `woken` counts
+     * wakes since the last successful run, so a run can tell whether another came while it was out.
+     * → whether it will run.
      */
     async wake() {
         if (!(await this.ctx.storage.get("config")) || (await this.ctx.storage.get("paused"))) return false;
@@ -149,8 +150,8 @@ export class App extends DurableObject {
 
     /**
      * When the next run is, after one that returned `ran` (src/indexer/index.js update: { next }, null if it failed).
-     * Woken while it ran: now. A failed run: in RUN_EVERY. Else when it has work left (at least RUN_EVERY from now),
-     * or on the backstop.
+     * Woken while it ran: now. A failed run: in RUN_EVERY. Else at `ran.next`, kept between RUN_EVERY and the backstop
+     * from now; with no `next`, on the backstop.
      */
     nextRun(ran, wokenAgain) {
         const now = Date.now(), soon = now + RUN_EVERY;
@@ -228,7 +229,7 @@ export class App extends DurableObject {
         const env = await this.appEnv();
         if (!env || (await this.ctx.storage.get("paused"))) return;
         const name = await this.ctx.storage.get("name"), woken = await this.ctx.storage.get("woken");
-        await startWatcher(this.env, env.CONFIG.network); // a no-op while it runs: this is what starts it after a deploy
+        await startWatcher(this.env, env.CONFIG.network); // a no-op while it's running; how a stopped or new one starts
         this.usage.runs++;
         const t0 = Date.now();
         let ran = null;
@@ -251,6 +252,7 @@ export class App extends DurableObject {
             if ((await this.ctx.storage.get("config"))
                 && !(await this.ctx.storage.get("paused"))
             ) {
+                // `woken` changed while this run was out: another wake came in, so run again now.
                 const now = await this.ctx.storage.get("woken");
                 await this.ctx.storage.setAlarm(this.nextRun(ran, now != null && now !== woken));
             }

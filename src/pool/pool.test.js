@@ -626,7 +626,7 @@ test("the watcher wakes only the apps whose repos moved; between wakes, apps run
     const idle = await alarmsOf(env, "shop", "blog");
     for (const ms of Object.values(idle)) expect(ms).toBeGreaterThan(BACKSTOP_EVERY - 5_000);
 
-    // The watcher's first run reads from MARGIN blocks back (here: the whole short log): both are woken, once.
+    // The watcher's first run reads the last 2 × MARGIN blocks (here: the whole short log): both are woken, once.
     await watcher.alarm();
     expect(await watcher.ctx.storage.getAlarm()).toBeGreaterThan(Date.now());
     expect((await (await call(env, "GET", "/_pool/watch")).json()).watchers).toMatchObject([{ network: "baseSepolia", running: true, lastError: null, totals: { woken: 2, failed: 0 } }]);
@@ -643,7 +643,8 @@ test("the watcher wakes only the apps whose repos moved; between wakes, apps run
     await shop.alarm();
     expect((await get(env, "https://shop.pool.test/view.json")).records.map((r) => r.id)).toEqual(["oak-table", "pine-chair"]);
     expect(await shop.ctx.storage.get("woken")).toBeUndefined();
-    // Its gist was made minutes ago (at most every 10 minutes): the next run is when it's due, then the backstop.
+    // Its gist was just made, and is remade at most every CENTROIDS_EVERY (10 minutes): the next run is when it's due,
+    // then the backstop.
     const gistDue = (await alarmsOf(env, "shop")).shop;
     expect(gistDue).toBeGreaterThan(5 * 60_000);
     expect(gistDue).toBeLessThanOrEqual(10 * 60_000);
@@ -728,7 +729,7 @@ test("after a deploy, an app's next run starts its network's watcher; one that s
     await call(env, "PUT", "/_pool/apps/shop", { repos: ["shop"] });
     const shop = await env.APPS.instance("shop"), watcher = await env.WATCHERS.instance("baseSepolia");
     shop.runOpts = { fangorn: indexer };
-    await watcher.ctx.storage.deleteAlarm(); // a watcher that isn't running (a new deploy, or it stopped)
+    await watcher.ctx.storage.deleteAlarm(); // not running (never started since the deploy that adds it, or stopped)
     await shop.alarm();
     expect(await watcher.ctx.storage.getAlarm()).toBeLessThanOrEqual(Date.now());
     expect(env.WATCHERS.instance("base")).toBeUndefined(); // only its own network's

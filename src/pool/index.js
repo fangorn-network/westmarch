@@ -2,8 +2,8 @@
 // to deploy/deploy.sh's Worker + D1 + cron per app: adding an app is a write, not a deploy, and an idle app costs
 // only its storage.
 //
-// Each App runs src/indexer/index.js unchanged: its `update` on an alarm instead of a cron (when woken by its network's
-// chain watcher, src/pool/watcher.js, while it has work left, and on a backstop), and its
+// Each App runs src/indexer/index.js unchanged: its `update` on an alarm instead of a cron (when its network's chain
+// watcher, src/pool/watcher.js, wakes it, while it has work left, and on a BACKSTOP_EVERY backstop), and its
 // `fetch` for the app's routes (/api.json, /view.json, /search, /mcp, /publish), over its own SQLite through a
 // D1-shaped wrapper (src/pool/sql.js). Its config and gas key live in its storage; src/pool/tenant.js checks the one and
 // seals the other. Vectors any app already made come from one shared cache (`Embeds`, src/pool/embeds.js).

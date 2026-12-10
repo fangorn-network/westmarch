@@ -106,13 +106,12 @@ export function manifest(config, { origin, gateway, name, paywall, fangorn = FAN
 /**
  * One cron run. `fangorn`, `step` (most blocks to fold) and `perRun` (most record changes to apply) are for tests; the
  * Worker passes none. An update with more than `perRun` changes is split over several runs (see `cursor` in src/search/d1.js).
- * `force` skips the gate and restitches: the caller already knows a followed repo moved (the pool's watcher saw it,
- * src/pool/watcher.js), and the gate's filtered log read can lag the one that saw it.
+ * `force` restitches without first asking the chain, by repo name, whether a followed repo moved: the caller already
+ * knows one did (the pool's watcher saw it, src/pool/watcher.js), and that filtered log read can lag the one that saw it.
  *
- * → { next }: when this index next has work without a repo moving. Now (Date.now()) while a catch-up, a split update,
- * embedding or checking is left over; the time a held-back gist is due; else null. A cron ignores it; the pool, when
- * apps run only when woken, runs the app again then (src/pool/app.js). A repos index's cards and gists aren't counted:
- * the pool doesn't run one.
+ * → { next }: when this index next has work without a repo moving. now() while a catch-up, a split update, embedding
+ * or checking is left over; the time a held-back gist is due; else null. A cron ignores it; the pool runs the app again
+ * then (src/pool/app.js). A repos index's cards and gists aren't counted: the pool doesn't run one.
  */
 export async function update(env, log = console.log, { fangorn = fangornOf(env), step = FOLD_PER_RUN, perRun = CHANGES_PER_RUN, now = Date.now, force = false } = {}) {
     const config = env.CONFIG, gate = await gatesOf(config), index = indexOf(env, fangorn, gate, perRun);
@@ -166,6 +165,7 @@ export async function update(env, log = console.log, { fangorn = fangornOf(env),
     // The gist, once this version's served records all have vectors (and no update is split over runs). Checked after
     // this run's embedding, so a repo that gets a record or two every run still gets one.
     const at = await index.getMeta("stitch"), version = at && `${at.root}:${(await index.getMeta("verdicts")) ?? ""}`;
+    // A repos index has no unembedded(): a full embedding batch means there may be more.
     const cursor = await index.getMeta("cursor"), unembedded = index.unembedded ? await index.unembedded() : n >= EMBED_PER_RUN;
     if (at?.caughtUp === false || cursor || unembedded) due(now()); // a catch-up, a split update or embedding left over
     if (index.gist && version && !cursor) {

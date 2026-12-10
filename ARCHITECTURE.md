@@ -103,7 +103,7 @@ They are free, rate-limited, and a single point of failure for every index.
 | `App` | one per pooled app (`idFromName(name)`) | config, sealed gas key, gas status, its SQLite index (records, vectors, FTS5, meta), alarm | a run when its watcher wakes it (and every 60 s while it has work left), plus a backstop every 6 h (≈ 120 a month) |
 | `Directory` | one (`"directory"`) | every app: `name, created, owner, runtime (pool \| dedicated), url, meta (network, follow, publishPerDay, priced), paused` | per admin/route call |
 | `Embeds` | one (`"embeds"`) | shared embedding cache keyed by `sha256(model, prompt, text)` | one read and write per embedding batch; turns repeat embeddings into cache hits |
-| `Watcher` | one per network (`idFromName(network)`), started by any run of an app on it | block read up to, recent log entry ids, apps left to wake, totals | alarm every 60 s: a block-number read and one unfiltered registry log read per network (not per app); wakes the apps whose repos moved (`Directory.followers`) |
+| `Watcher` | one per network (`idFromName(network)`), started by any run of an app on it, by admin calls that put, resume or run one, and by `POST /_pool/watch` | block read up to, recent log entry ids, apps left to wake, totals | alarm every 60 s: a block-number read and one unfiltered registry log read per network (not per app); wakes the apps whose repos moved (`Directory.followers`) |
 
 **Durable Object inside fangorn-website:**
 

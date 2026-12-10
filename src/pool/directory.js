@@ -35,7 +35,8 @@ export class Directory extends DurableObject {
     async routes(publisher, repo) { return (await this.list()).filter((r) => !r.paused && takes(r.meta, publisher, repo)); }
     /**
      * The pooled apps on `network` that follow any of `moved` ([{ publisher, repo }]), not paused: the ones the watcher
-     * wakes (src/pool/watcher.js). An entry without meta (made before the directory kept it) is woken by any move.
+     * wakes (src/pool/watcher.js). An entry without meta (made before the directory kept it) is woken by any move, on any
+     * network.
      */
     async followers(network, moved) {
         const out = [];

@@ -1,11 +1,11 @@
 // The pool's chain watcher: one Durable Object per network that reads the whole registry's update log once a minute and
-// wakes only the apps that follow a repo that moved (src/pool/directory.js followers). Apps don't read the chain on a
-// timer: an app runs when woken, while it has work left, and on its backstop (src/pool/app.js), so the chain is read
-// once a minute per network, not per app.
+// wakes only the apps that follow a repo that moved (src/pool/directory.js followers). An app runs only when woken,
+// while it has work left, and on its BACKSTOP_EVERY backstop (src/pool/app.js), so the chain is read once a minute per
+// network, not per app.
 //
-// A watcher is started by every run of an app on its network, and by admin calls that make, resume or run one
-// (startWatcher: a no-op while it's running). So after a deploy each network's watcher is running within a minute, and
-// one that stopped is started again by the next app run.
+// A watcher is started by every run of an app on its network, by admin calls that put, resume or run one, and by
+// POST /_pool/watch (startWatcher: a no-op while it's running). Alarms outlive deploys, so this is what starts it after
+// the deploy that adds it, and what restarts one that stopped.
 
 import { DurableObject } from "cloudflare:workers";
 import { ChainRegistry } from "@fangorn-network/sdk";
@@ -50,10 +50,7 @@ export class Watcher extends DurableObject {
         return this._registry;
     }
 
-    /**
-     * Runs from now on, if it isn't already. A first run reads only the last MARGIN blocks: what came before is each
-     * app's own catch-up. → whether it was started now.
-     */
+    /** Runs from now on, if it isn't already. → whether it was started now. */
     async start(network) {
         const had = await this.ctx.storage.get("network");
         if (had && had !== network) throw new Error(`this watcher is ${had}'s, not ${network}'s`);
@@ -99,6 +96,7 @@ export class Watcher extends DurableObject {
             // Apps left from the last run are woken before the log is read again.
             if (!queue.length) {
                 const registry = this.registry(network), head = await registry.clock();
+                // A first run reads only the last 2 × MARGIN blocks: what came before is each app's own catch-up.
                 const cursor = s.get("cursor") != null ? BigInt(s.get("cursor")) : head - MARGIN;
                 const from = cursor > MARGIN ? cursor - MARGIN + 1n : 0n;
                 const to = from + SPAN - 1n < head ? from + SPAN - 1n : head;
