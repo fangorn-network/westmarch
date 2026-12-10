@@ -65,7 +65,12 @@ function namespace(Class, env) {
     return {
         idFromName: (n) => n,
         get(id) {
-            if (!live.has(id)) live.set(id, (async () => new Class({ storage: await doStorage(), blockConcurrencyWhile: (fn) => fn() }, env))());
+            if (!live.has(id)) live.set(id, (async () => {
+                const storage = await doStorage(), o = new Class({ storage, blockConcurrencyWhile: (fn) => fn() }, env);
+                // As in the runtime, a running alarm handler sees no alarm until something sets one.
+                if (o.alarm) { const alarm = o.alarm.bind(o); o.alarm = async () => { await storage.deleteAlarm(); return alarm(); }; }
+                return o;
+            })());
             return new Proxy({}, {
                 get: (_, m) => async (...a) => {
                     const o = await live.get(id);
@@ -735,3 +740,78 @@ test("after a deploy, an app's next run starts its network's watcher; one that s
     expect(env.WATCHERS.instance("base")).toBeUndefined(); // only its own network's
 });
 
+
+// Ways an app could be left stale until its backstop run.
+
+test("reconfiguring an idle app runs it now, on its new repos; the same config again leaves its alarm alone", async () => {
+    const net = memoryNetwork();
+    const [alice, indexer] = await Promise.all([net.client(), net.client()]);
+    await alice.initRepo("shop");
+    await alice.uploadBatch("shop", [{ id: "oak-table", type: "item", payload: { title: "oak table" } }]);
+    await alice.initRepo("blog");
+    await alice.uploadBatch("blog", [{ id: "first-post", type: "post", payload: { title: "first post" } }]);
+    const env = poolEnv();
+    await call(env, "PUT", "/_pool/apps/mine", { repos: ["shop"] });
+    const mine = await env.APPS.instance("mine");
+    mine.runOpts = { fangorn: indexer };
+    await mine.alarm();
+    expect((await alarmsOf(env, "mine")).mine).toBeGreaterThan(BACKSTOP_EVERY - 5_000); // idle
+
+    // It switches to blog, whose last move came before: no watcher will wake it for that.
+    await call(env, "PUT", "/_pool/apps/mine", { repos: ["blog"] });
+    expect((await alarmsOf(env, "mine")).mine).toBeLessThanOrEqual(0);
+    await mine.alarm();
+    expect((await get(env, "https://mine.pool.test/view.json")).records.map((r) => r.id)).toEqual(["first-post"]);
+
+    const at = await mine.ctx.storage.getAlarm();
+    await call(env, "PUT", "/_pool/apps/mine", { repos: ["blog"] });
+    expect(await mine.ctx.storage.getAlarm()).toBe(at);
+});
+
+test("a watcher stopped while waking apps wakes the rest when it runs again", async () => {
+    const net = memoryNetwork();
+    const [alice, indexer] = await Promise.all([net.client(), net.client()]);
+    await alice.initRepo("shop");
+    await alice.uploadBatch("shop", [{ id: "oak-table", type: "item", payload: { title: "oak table" } }]);
+    await alice.initRepo("blog");
+    await alice.uploadBatch("blog", [{ id: "first-post", type: "post", payload: { title: "first post" } }]);
+    const env = poolEnv();
+    await call(env, "PUT", "/_pool/apps/shop", { repos: ["shop"] });
+    await call(env, "PUT", "/_pool/apps/blog", { repos: ["blog"] });
+    const [shop, blog] = await Promise.all(["shop", "blog"].map((n) => env.APPS.instance(n)));
+    const watcher = await env.WATCHERS.instance("baseSepolia");
+    watcher.runOpts = { fangorn: indexer };
+
+    // The log is read, then the invocation stops before any app is woken.
+    watcher.wakeSome = async () => { throw new Error("invocation stopped"); };
+    await watcher.alarm();
+    expect(await shop.ctx.storage.get("woken")).toBeUndefined();
+    expect((await (await call(env, "GET", "/_pool/watch")).json()).watchers).toMatchObject([{ network: "baseSepolia", queued: 2 }]);
+
+    delete watcher.wakeSome;
+    await watcher.alarm();
+    expect(await shop.ctx.storage.get("woken")).toBe(1);
+    expect(await blog.ctx.storage.get("woken")).toBe(1);
+});
+
+test("a wake that comes in while a woken run funds its gas runs the app again now", async () => {
+    const net = memoryNetwork();
+    const [alice, indexer] = await Promise.all([net.client(), net.client()]);
+    await alice.initRepo("shop");
+    await alice.uploadBatch("shop", [{ id: "oak-table", type: "item", payload: { title: "oak table" } }]);
+    const env = poolEnv();
+    await call(env, "PUT", "/_pool/apps/shop", { repos: ["shop"] });
+    const shop = await env.APPS.instance("shop");
+    shop.runOpts = { fangorn: indexer };
+    await shop.alarm();
+
+    // Woken; the run indexes (done with that wake), then funds its gas, and a second wake comes in meanwhile.
+    expect(await shop.wake()).toBe(true);
+    await shop.ctx.storage.delete("gas"); // its gas is due a check
+    let funded = 0;
+    shop.fund = async () => { funded++; await shop.wake(); return null; };
+    await shop.alarm();
+    expect(funded).toBe(1);
+    expect(await shop.ctx.storage.get("woken")).toBe(1);
+    expect((await alarmsOf(env, "shop")).shop).toBeLessThanOrEqual(0);
+});

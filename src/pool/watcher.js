@@ -109,7 +109,8 @@ export class Watcher extends DurableObject {
                 // The next read starts MARGIN blocks back: remember what's in them.
                 const keep = Object.fromEntries(entries.filter((e) => BigInt(e.t) > to - MARGIN).map((e) => [e.id, String(e.t)]));
                 totals.moved += moved.size;
-                await this.ctx.storage.put({ cursor: to.toString(), seen: keep, last: { at: new Date().toISOString(), from: from.toString(), to: to.toString(), head: head.toString(), moved: moved.size, apps: queue.length } });
+                // Saved with the cursor: a run stopped while waking them leaves the rest for the next.
+                await this.ctx.storage.put({ cursor: to.toString(), seen: keep, queue, totals, last: { at: new Date().toISOString(), from: from.toString(), to: to.toString(), head: head.toString(), moved: moved.size, apps: queue.length } });
             }
             if (queue.length) {
                 queue = await this.wakeSome(network, queue, totals);

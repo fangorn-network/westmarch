@@ -53,7 +53,7 @@
   },
   "dependencies": {
     "@cfworker/json-schema": "^4.1.6",
-    "@fangorn-network/sdk": "^0.2.4",
+    "@fangorn-network/sdk": "^0.2.5",
     "@huggingface/transformers": "^4.2.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@x402/core": "^2.32.0",

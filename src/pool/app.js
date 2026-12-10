@@ -111,8 +111,11 @@ export class App extends DurableObject {
             const { address, sealed } = await newKey(this.env.MASTER_KEY, name);
             await this.ctx.storage.put({ key: sealed, address });
         }
+        const before = await this.ctx.storage.get("config");
         await this.ctx.storage.put({ name, config });
-        if (!(await this.ctx.storage.get("paused")) && (await this.ctx.storage.getAlarm()) == null) await this.ctx.storage.setAlarm(Date.now());
+        // A changed config runs now: no watcher wakes it for repos it newly follows that last moved before.
+        const changed = before != null && JSON.stringify(before) !== JSON.stringify(config);
+        if (!(await this.ctx.storage.get("paused")) && (changed || (await this.ctx.storage.getAlarm()) == null)) await this.ctx.storage.setAlarm(Date.now());
         return this.status();
     }
 
@@ -150,12 +153,11 @@ export class App extends DurableObject {
 
     /**
      * When the next run is, after one that returned `ran` (src/indexer/index.js update: { next }, null if it failed).
-     * Woken while it ran: now. A failed run: in RUN_EVERY. Else at `ran.next`, kept between RUN_EVERY and the backstop
-     * from now; with no `next`, on the backstop.
+     * A failed run: in RUN_EVERY. Else at `ran.next`, kept between RUN_EVERY and the backstop from now; with no `next`,
+     * on the backstop.
      */
-    nextRun(ran, wokenAgain) {
+    nextRun(ran) {
         const now = Date.now(), soon = now + RUN_EVERY;
-        if (wokenAgain) return now;
         if (!ran) return soon;
         const backstop = now + (Number(this.env.BACKSTOP_EVERY) || BACKSTOP_EVERY);
         return ran.next == null ? backstop : Math.min(Math.max(ran.next, soon), backstop);
@@ -252,9 +254,10 @@ export class App extends DurableObject {
             if ((await this.ctx.storage.get("config"))
                 && !(await this.ctx.storage.get("paused"))
             ) {
-                // `woken` changed while this run was out: another wake came in, so run again now.
-                const now = await this.ctx.storage.get("woken");
-                await this.ctx.storage.setAlarm(this.nextRun(ran, now != null && now !== woken));
+                // A running alarm handler sees no alarm until one is set: one set while this run was out (a wake, a
+                // changed config, a resume) is kept if it's sooner.
+                const set = await this.ctx.storage.getAlarm(), next = this.nextRun(ran);
+                await this.ctx.storage.setAlarm(set != null ? Math.min(set, next) : next);
             }
         }
     }
