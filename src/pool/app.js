@@ -133,14 +133,17 @@ export class App extends DurableObject {
     /**
      * Runs now, unless removed or paused. A wake means a followed repo moved (the watcher saw it, or run() was called
      * after a publish), so runs pass `force` (restitch without asking the chain) until one succeeds. `woken` counts
-     * wakes since the last successful run, so a run can tell whether another came while it was out.
+     * wakes since the last successful run, so a run can tell whether another came while it was out. `at`: the block the
+     * watcher saw the move at (the latest kept, `wokenAt`); the wake stays until a run's RPC has reached it.
      * → whether it will run.
      */
-    async wake() {
+    async wake(at) {
         if (!(await this.ctx.storage.get("config")) || (await this.ctx.storage.get("paused"))) return false;
+        const had = await this.ctx.storage.get("wokenAt");
         await this.ctx.storage.put("woken", ((await this.ctx.storage.get("woken")) ?? 0) + 1);
-        const at = await this.ctx.storage.getAlarm();
-        if (at == null || at > Date.now()) await this.ctx.storage.setAlarm(Date.now());
+        if (at != null && (had == null || BigInt(at) > BigInt(had))) await this.ctx.storage.put("wokenAt", String(at));
+        const alarm = await this.ctx.storage.getAlarm();
+        if (alarm == null || alarm > Date.now()) await this.ctx.storage.setAlarm(Date.now());
         return true;
     }
 
@@ -230,15 +233,16 @@ export class App extends DurableObject {
     async alarm() {
         const env = await this.appEnv();
         if (!env || (await this.ctx.storage.get("paused"))) return;
-        const name = await this.ctx.storage.get("name"), woken = await this.ctx.storage.get("woken");
+        const name = await this.ctx.storage.get("name"), woken = await this.ctx.storage.get("woken"), wokenAt = await this.ctx.storage.get("wokenAt");
         await startWatcher(this.env, env.CONFIG.network); // a no-op while it's running; how a stopped or new one starts
         this.usage.runs++;
         const t0 = Date.now();
         let ran = null;
         try {
-            ran = await update(env, (m) => console.log(`${name}: ${m}`), { ...this.runOpts, ...(woken && { force: true }) });
-            // Woken, and not again while it ran: done with that wake. (A failed run keeps it: the retry restitches too.)
-            if (woken && (await this.ctx.storage.get("woken")) === woken) await this.ctx.storage.delete("woken");
+            ran = await update(env, (m) => console.log(`${name}: ${m}`), { ...this.runOpts, ...(woken && { force: true, atLeast: wokenAt }) });
+            // Woken, not again while it ran, and its RPC reached the move: done with that wake. (A failed or lagging run
+            // keeps it: the retry restitches too.)
+            if (woken && !ran.lagging && (await this.ctx.storage.get("woken")) === woken) await this.ctx.storage.delete(["woken", "wokenAt"]);
             await this.ctx.storage.put("lastRun", new Date().toISOString());
             await this.ctx.storage.delete("lastError");
 

@@ -108,14 +108,18 @@ export function manifest(config, { origin, gateway, name, paywall, fangorn = FAN
  * Worker passes none. An update with more than `perRun` changes is split over several runs (see `cursor` in src/search/d1.js).
  * `force` restitches without first asking the chain, by repo name, whether a followed repo moved: the caller already
  * knows one did (the pool's watcher saw it, src/pool/watcher.js), and that filtered log read can lag the one that saw it.
+ * `atLeast` is the block it was seen at: an RPC whose head is short of it would restitch without it, so `force` waits
+ * for the head to reach it (`lagging`), and the rest of the run goes on.
  *
  * → { next }: when this index next has work without a repo moving. now() while a catch-up, a split update, embedding
- * or checking is left over; the time a held-back gist is due; else null. A cron ignores it; the pool runs the app again
- * then (src/pool/app.js). A repos index's cards and gists aren't counted: the pool doesn't run one.
+ * or checking is left over; the time a held-back gist is due; else null. `lagging`: `force` waited for `atLeast`. A cron ignores
+ * both; the pool runs the app again then, and keeps its wake while it lags (src/pool/app.js). A repos index's cards and gists aren't counted: the pool doesn't run one.
  */
-export async function update(env, log = console.log, { fangorn = fangornOf(env), step = FOLD_PER_RUN, perRun = CHANGES_PER_RUN, now = Date.now, force = false } = {}) {
+export async function update(env, log = console.log, { fangorn = fangornOf(env), step = FOLD_PER_RUN, perRun = CHANGES_PER_RUN, now = Date.now, force = false, atLeast = null } = {}) {
     const config = env.CONFIG, gate = await gatesOf(config), index = indexOf(env, fangorn, gate, perRun);
     const registry = fangorn.getRegistry(), head = await registry.clock();
+    const lagging = force && atLeast != null && head < BigInt(atLeast);
+    if (lagging) log(`waiting: the RPC is at block ${head}, woken for ${atLeast}`);
     // Where the gate starts: after the block the saved stitch is folded up to (saved in the same batch as its records),
     // or after the block an earlier run's gate found nothing up to (`checked`), whichever is later.
     const saved = await index.getMeta("stitch"), checked = await index.getMeta("checked");
@@ -129,7 +133,7 @@ export async function update(env, log = console.log, { fangorn = fangornOf(env),
     // filtered by repo name, whether one we follow did. (With publishers named, every run restitches.)
     const names = reposOf(config);
     // A prefix pattern (one ending in *, e.g. lb-*) can't be asked for by name: restitch every run then.
-    let moved = force || behind || config.publishers || !names || names.some((n) => n.endsWith("*"));
+    let moved = (force && !lagging) || behind || config.publishers || !names || names.some((n) => n.endsWith("*"));
     for (const repo of moved ? [] : names)
         if ((await registry.log({ repo }, from + 1n, head)).length) { moved = true; break; }
     // A new index starts from CHECKPOINT's stitch (src/core/checkpoint.js), not the log's first block. Not a repos
@@ -188,7 +192,8 @@ export async function update(env, log = console.log, { fangorn = fangornOf(env),
         log(`view published: ${await publishView(fangorn, config.publishView, view)}`);
         await index.setMeta("published", version);
     }
-    return { next };
+    if (lagging) due(now());
+    return { next, lagging };
 }
 
 /**

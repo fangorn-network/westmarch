@@ -72,16 +72,18 @@ export class Watcher extends DurableObject {
         };
     }
 
-    /** Wakes the first WAKE_PER_RUN of `names` (counted in `totals`) → the rest. */
-    async wakeSome(network, names, totals) {
+    /** Wakes the first WAKE_PER_RUN of `names` for a move seen at block `at` (counted in `totals`) → { rest, failed }. */
+    async wakeSome(network, names, at, totals) {
         const batch = names.slice(0, WAKE_PER_RUN);
-        const woke = await Promise.allSettled(batch.map((name) => this.env.APPS.get(this.env.APPS.idFromName(name)).wake()));
-        const failed = woke.filter((w) => w.status === "rejected");
+        const woke = await Promise.allSettled(batch.map((name) => this.env.APPS.get(this.env.APPS.idFromName(name)).wake(at)));
+        const failed = batch.filter((_, i) => woke[i].status === "rejected");
         totals.woken += batch.length - failed.length;
         totals.failed += failed.length;
-        // An app that didn't wake catches up on its backstop run.
-        if (failed.length) console.error(`westmarch watcher ${network}: ${failed.length} of ${batch.length} apps didn't wake: ${failed[0].reason?.message ?? failed[0].reason}`);
-        return names.slice(WAKE_PER_RUN);
+        if (failed.length) {
+            const { reason } = woke.find((w) => w.status === "rejected");
+            console.error(`westmarch watcher ${network}: ${failed.length} of ${batch.length} apps didn't wake: ${reason?.message ?? reason}`);
+        }
+        return { rest: names.slice(WAKE_PER_RUN), failed };
     }
 
     async alarm() {
@@ -89,10 +91,10 @@ export class Watcher extends DurableObject {
         if (!network) return;
         let next = Date.now() + WATCH_EVERY;
         try {
-            const s = await this.ctx.storage.get(["cursor", "seen", "queue", "totals"]);
+            const s = await this.ctx.storage.get(["cursor", "seen", "queue", "queueAt", "retry", "totals"]);
             const totals = s.get("totals") ?? { runs: 0, moved: 0, woken: 0, failed: 0 };
             totals.runs++;
-            let queue = s.get("queue") ?? [];
+            let queue = s.get("queue") ?? [], queueAt = s.get("queueAt") ?? null, retry = s.get("retry") ?? [];
             // Apps left from the last run are woken before the log is read again.
             if (!queue.length) {
                 const registry = this.registry(network), head = await registry.clock();
@@ -104,19 +106,31 @@ export class Watcher extends DurableObject {
                 const entries = to >= from ? await registry.log({}, from, to) : [];
                 const seen = s.get("seen") ?? {};
                 const moved = new Map();
-                for (const e of entries) if (!seen[e.id]) moved.set(`${e.publisher.toLowerCase()}/${e.repo}`, { publisher: e.publisher, repo: e.repo });
-                queue = moved.size ? await this.env.DIRECTORY.get(this.env.DIRECTORY.idFromName("directory")).followers(network, [...moved.values()]) : [];
+                // queueAt: the latest block a move was seen at. A woken app's RPC must reach it to restitch with the move.
+                // Kept while apps that didn't wake are tried again: it's the block they were woken for, or later.
+                if (!retry.length) queueAt = null;
+                for (const e of entries) {
+                    if (seen[e.id]) continue;
+                    moved.set(`${e.publisher.toLowerCase()}/${e.repo}`, { publisher: e.publisher, repo: e.repo });
+                    if (queueAt == null || BigInt(e.t) > BigInt(queueAt)) queueAt = String(e.t);
+                }
+                const followers = moved.size ? await this.env.DIRECTORY.get(this.env.DIRECTORY.idFromName("directory")).followers(network, [...moved.values()]) : [];
+                // Apps that didn't wake go again with each read of the log: never holding up the next read.
+                queue = [...new Set([...followers, ...retry])];
+                retry = [];
                 // The next read starts MARGIN blocks back: remember what's in them.
                 const keep = Object.fromEntries(entries.filter((e) => BigInt(e.t) > to - MARGIN).map((e) => [e.id, String(e.t)]));
                 totals.moved += moved.size;
                 // Saved with the cursor: a run stopped while waking them leaves the rest for the next.
-                await this.ctx.storage.put({ cursor: to.toString(), seen: keep, queue, totals, last: { at: new Date().toISOString(), from: from.toString(), to: to.toString(), head: head.toString(), moved: moved.size, apps: queue.length } });
+                await this.ctx.storage.put({ cursor: to.toString(), seen: keep, queue, queueAt, retry, totals, last: { at: new Date().toISOString(), from: from.toString(), to: to.toString(), head: head.toString(), moved: moved.size, apps: queue.length } });
             }
             if (queue.length) {
-                queue = await this.wakeSome(network, queue, totals);
+                const { rest, failed } = await this.wakeSome(network, queue, queueAt, totals);
+                queue = rest;
+                retry = [...new Set([...retry, ...failed])];
                 if (queue.length) next = Date.now() + SOON;
             }
-            await this.ctx.storage.put({ queue, totals, lastRun: new Date().toISOString() });
+            await this.ctx.storage.put({ queue, retry, totals, lastRun: new Date().toISOString() });
             await this.ctx.storage.delete("lastError");
         } catch (e) {
             console.error(`westmarch watcher ${network}: ${e?.stack ?? e}`);

@@ -815,3 +815,71 @@ test("a wake that comes in while a woken run funds its gas runs the app again no
     expect(await shop.ctx.storage.get("woken")).toBe(1);
     expect((await alarmsOf(env, "shop")).shop).toBeLessThanOrEqual(0);
 });
+
+test("a woken run whose RPC lags the watcher's keeps the wake until it reaches the publish", async () => {
+    const net = memoryNetwork();
+    const [alice, indexer, watching] = await Promise.all([net.client(), net.client(), net.client()]);
+    await alice.initRepo("shop");
+    await alice.uploadBatch("shop", [{ id: "oak-table", type: "item", payload: { title: "oak table" } }]);
+    const env = poolEnv();
+    await call(env, "PUT", "/_pool/apps/shop", { repos: ["shop"] });
+    const shop = await env.APPS.instance("shop"), watcher = await env.WATCHERS.instance("baseSepolia");
+    shop.runOpts = { fangorn: indexer };
+    watcher.runOpts = { fangorn: watching };
+    await shop.alarm();
+    await watcher.alarm(); // its first run wakes shop for the log so far
+    await shop.alarm();
+    const view = async () => (await get(env, "https://shop.pool.test/view.json")).records.map((r) => r.id);
+    expect(await view()).toEqual(["oak-table"]);
+
+    // The app's RPC stays a block behind the publish the watcher sees.
+    const lagged = await indexer.getRegistry().clock();
+    await alice.uploadBatch("shop", [{ id: "pine-chair", type: "item", payload: { title: "pine chair" } }]);
+    const registryOf = indexer.getRegistry.bind(indexer), restitch = indexer.restitch.bind(indexer);
+    indexer.getRegistry = () => { const r = registryOf(); return Object.assign(Object.create(r), { clock: async () => lagged, log: (f, from, to) => r.log(f, from, to > lagged ? lagged : to) }); };
+    indexer.restitch = (patterns, prev, upTo) => restitch(patterns, prev, upTo == null || upTo > lagged ? lagged : upTo);
+    expect(await watching.getRegistry().clock()).toBeGreaterThan(lagged);
+    await watcher.alarm();
+    expect((await alarmsOf(env, "shop")).shop).toBeLessThanOrEqual(0);
+
+    // Its woken run can't see the publish yet: the wake stays, and it tries again in RUN_EVERY, not on the backstop.
+    await shop.alarm();
+    expect(await view()).toEqual(["oak-table"]);
+    expect((await alarmsOf(env, "shop")).shop).toBeLessThanOrEqual(RUN_EVERY);
+
+    // Its RPC catches up, with nothing else published: the watcher doesn't wake it again, and the next run indexes it.
+    indexer.getRegistry = registryOf;
+    indexer.restitch = restitch;
+    await watcher.alarm();
+    await shop.alarm();
+    expect(await view()).toEqual(["oak-table", "pine-chair"]);
+    expect(await shop.ctx.storage.get("woken")).toBeUndefined();
+});
+
+test("an app the watcher couldn't wake is woken by a later watcher run", async () => {
+    const net = memoryNetwork();
+    const [alice, indexer] = await Promise.all([net.client(), net.client()]);
+    await alice.initRepo("shop");
+    await alice.uploadBatch("shop", [{ id: "oak-table", type: "item", payload: { title: "oak table" } }]);
+    await alice.initRepo("blog");
+    await alice.uploadBatch("blog", [{ id: "first-post", type: "post", payload: { title: "first post" } }]);
+    const env = poolEnv();
+    await call(env, "PUT", "/_pool/apps/shop", { repos: ["shop"] });
+    await call(env, "PUT", "/_pool/apps/blog", { repos: ["blog"] });
+    const [shop, blog] = await Promise.all(["shop", "blog"].map((n) => env.APPS.instance(n)));
+    const watcher = await env.WATCHERS.instance("baseSepolia");
+    watcher.runOpts = { fangorn: indexer };
+
+    // Blog's wake fails once (its Durable Object overloaded, say); shop's goes through.
+    blog.wake = async () => { delete blog.wake; throw new Error("overloaded"); };
+    await watcher.alarm();
+    expect(await shop.ctx.storage.get("woken")).toBe(1);
+    expect(await blog.ctx.storage.get("woken")).toBeUndefined();
+    expect((await (await call(env, "GET", "/_pool/watch")).json()).watchers).toMatchObject([{ totals: { woken: 1, failed: 1 } }]);
+    expect(await watcher.ctx.storage.getAlarm()).toBeGreaterThan(Date.now() + 30_000); // tried again in a minute, not in a second
+
+    // With nothing else published, a later run wakes it.
+    await watcher.alarm();
+    expect(await blog.ctx.storage.get("woken")).toBe(1);
+    expect(await shop.ctx.storage.get("woken")).toBe(1); // not woken twice
+});
