@@ -1,5 +1,6 @@
 import { test, expect } from "vitest";
 import { mkdtempSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { memoryNetwork } from "@fangorn-network/sdk/lib/test/testbed.js";
@@ -8,6 +9,8 @@ import { sqliteIndex } from "./sqlite.js";
 import { fakeEmbedder } from "../testing/fakes.js";
 
 const tmp = () => join(mkdtempSync(join(tmpdir(), "indexer-")), "index.db");
+// Tests that write a real file wait on the disk (WAL syncs): 2 to 7 s on a busy one, past vitest's 5 s default.
+const ON_DISK = { timeout: 20_000 };
 
 async function setup({ path = ":memory:", embedder = fakeEmbedder(), repos = ["shop"] } = {}) {
     const net = memoryNetwork();
@@ -40,7 +43,7 @@ test("follows the stitch: puts, updates and deletes, embedding only what changed
     expect(embedder.seen.sort()).toEqual(["name: brass lamp", "name: oak table", "name: pine table"]);
 });
 
-test("the stitch and the rows are saved together, in one file: a reopen resumes both", async () => {
+test("the stitch and the rows are saved together, in one file: a reopen resumes both", ON_DISK, async () => {
     const path = tmp();
     const { alice, embedder, open } = await setup({ path });
     let { index, s } = open();
@@ -69,7 +72,7 @@ test("a failed embed writes nothing; the next update retries it", async () => {
     expect(ids(all(index))).toEqual(["t"]);
 });
 
-test("refuses a file embedded by another model", async () => {
+test("refuses a file embedded by another model", ON_DISK, async () => {
     const path = tmp();
     const { alice, open } = await setup({ path });
     const { index, s } = open();
@@ -77,9 +80,14 @@ test("refuses a file embedded by another model", async () => {
     await s.update();
     index.close();
     expect(() => open({ embedder: { ...fakeEmbedder(), id: { model: "other" } } })).toThrow(/embedded by/);
+    // same model, but its vectors were made from an older record text (every leaf): refused too, rather than mixed
+    const old = new DatabaseSync(path);
+    old.exec("DELETE FROM meta WHERE k = 'text'");
+    old.close();
+    expect(() => open()).toThrow(/older record text \(1, now 2\)/);
 });
 
-test("following other repos rebuilds: rows of repos no longer followed go", async () => {
+test("following other repos rebuilds: rows of repos no longer followed go", ON_DISK, async () => {
     const path = tmp();
     const { alice, open } = await setup({ path });
     let { index, s } = open();

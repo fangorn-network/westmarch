@@ -60,7 +60,10 @@ export { networkOf, fangornOf, fangornUrl, ORIGIN_HEADER } from "./env.js";
 export { deployedNetwork } from "../core/network.js";
 
 const AI_MODEL = "@cf/google/embeddinggemma-300m"; // EmbeddingGemma-300m, as src/embed/local.js runs it locally
-const EMBED_PER_RUN = 100;
+// Rows embedded a run, in Workers AI calls of AI_BATCH texts. 17k new records took ~3 hours at 100 a run (one a minute);
+// at 400 it's ~45 minutes. A text is at most EMBED_CHARS (src/embed/local.js), so a run's input stays bounded.
+const EMBED_PER_RUN = 400;
+const AI_BATCH = 100;
 const CHECK_PER_RUN = 25; // each is a file read and a call to the validator Worker: subrequests
 // The most blocks one run folds: a catch-up from far back (a repos index starts from nothing) goes in steps that each
 // save, rather than one fold whose time and requests grow with the network's history. On Base Sepolia (2 s blocks, a
@@ -83,8 +86,12 @@ const CENTROIDS_EVERY = 10 * 60_000;
  * by `gate` (gatesOf(CONFIG)): with schemas or rules in CONFIG, it serves only records that passed them.
  */
 export const indexOf = (env, fangorn, gate, perRun) => (env.CONFIG.index === "repos" ? d1Repos : d1Index)({ db: env.DB, fangorn, gate, perRun, open: env.SEALER?.open, gistOf });
-const encode = (env, prompt) => async (texts) =>
-    (await env.AI.run(AI_MODEL, { text: texts.map((t) => prompt + t) })).data.map((v) => matryoshka(v));
+const encode = (env, prompt) => async (texts) => {
+    const out = [];
+    for (let i = 0; i < texts.length; i += AI_BATCH)
+        out.push(...(await env.AI.run(AI_MODEL, { text: texts.slice(i, i + AI_BATCH).map((t) => prompt + t) })).data.map((v) => matryoshka(v)));
+    return out;
+};
 const CORS = { "access-control-allow-origin": "*", "access-control-allow-headers": `content-type, authorization, mcp-protocol-version, ${PAYMENT_HEADERS.request}`, "access-control-allow-methods": "GET, POST", "access-control-expose-headers": PAYMENT_HEADERS.expose };
 const json = (v, status = 200) => new Response(JSON.stringify(v), { status, headers: { "content-type": "application/json", "access-control-allow-origin": "*" } });
 // A private app's gate (src/indexer/private.js): one per isolate, so its cache of whose a token is is shared.
@@ -144,8 +151,11 @@ export async function update(env, log = console.log, { fangorn = fangornOf(env),
         if (checked) { log(`checked ${checked}, refused ${refused}`); await index.setMeta("verdicts", Date.now()); }
     }
     // EMBED_CACHE (src/pool/embeds.js, set by src/pool/index.js): vectors other apps already made come from there, past the budget.
+    // Rows indexed before the current embedText get their text made again (and their vector cleared), a page a run.
+    const retexted = await index.retext?.();
+    if (retexted) log(`retexted ${retexted}`);
     const cache = env.EMBED_CACHE?.({ model: AI_MODEL, prompt: DOCUMENT });
-    const n = await index.embedMissing(encode(env, DOCUMENT), EMBED_PER_RUN, { cache });
+    const n = await index.embedMissing(encode(env, DOCUMENT), EMBED_PER_RUN, { cache, scan: EMBED_PER_RUN * 4 });
     if (n) log(`embedded ${n}${cache ? ` (cache: ${cache.hits} hits, ${cache.misses} misses)` : ""}`);
     if (cache && (cache.hits || cache.misses)) {
         const c = (await index.getMeta("embedCache")) ?? { hits: 0, misses: 0, written: 0 };
