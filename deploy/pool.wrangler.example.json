@@ -8,10 +8,14 @@
     "bindings": [
       { "name": "APPS", "class_name": "App" },
       { "name": "DIRECTORY", "class_name": "Directory" },
-      { "name": "EMBEDS", "class_name": "Embeds" }
+      { "name": "EMBEDS", "class_name": "Embeds" },
+      { "name": "WATCHERS", "class_name": "Watcher" }
     ]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["App", "Directory", "Embeds"] }],
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["App", "Directory", "Embeds"] },
+    { "tag": "v2", "new_sqlite_classes": ["Watcher"] }
+  ],
   "alias": { "@huggingface/transformers": "./node_modules/@fangorn-network/westmarch/src/embed/no-model.js" },
   "vars": { "POOL_ZONE": "fangorn.network", "POOL_SERVICE": "westmarch-pool", "CF_ACCOUNT_ID": "<account id>", "APPS_PER_OWNER": "3" }
 }

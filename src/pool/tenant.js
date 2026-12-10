@@ -10,7 +10,7 @@ import { routesOf } from "../indexer/paywall.js";
 import { sealer } from "../core/seal.js";
 import { wrapper } from "../core/wrap.js";
 
-/** How often each app runs its update (src/pool/index.js): the per-app Worker's cron interval. */
+/** How often an app runs its update while it has work left, or after a failed run (src/pool/app.js). */
 export const RUN_EVERY = 60_000;
 
 /** App names, as the ops repo has them: lowercase letters, digits and dashes. */

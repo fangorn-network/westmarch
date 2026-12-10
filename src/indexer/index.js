@@ -113,10 +113,21 @@ export function manifest(config, { origin, gateway, name, paywall, fangorn = FAN
 /**
  * One cron run. `fangorn`, `step` (most blocks to fold) and `perRun` (most record changes to apply) are for tests; the
  * Worker passes none. An update with more than `perRun` changes is split over several runs (see `cursor` in src/search/d1.js).
+ * `force` restitches without first asking the chain, by repo name, whether a followed repo moved: the caller already
+ * knows one did (the pool's watcher saw it, src/pool/watcher.js), and that filtered log read can lag the one that saw it.
+ * `atLeast` is the block it was seen at: an RPC whose head is short of it would restitch without the move, so until the
+ * head reaches it `force` is set aside (the usual gate still runs) and the run returns `lagging`; the rest goes on.
+ *
+ * → { next, lagging }: `next` is when this index next has work without a repo moving: now() while a catch-up, a split
+ * update, embedding or checking is left over, or while `lagging`; the time a held-back gist is due; else null. A cron
+ * ignores both; the pool runs the app again at `next`, and keeps its wake while it lags (src/pool/app.js). A repos
+ * index's cards and gists aren't counted: the pool doesn't run one.
  */
-export async function update(env, log = console.log, { fangorn = fangornOf(env), step = FOLD_PER_RUN, perRun = CHANGES_PER_RUN, now = Date.now } = {}) {
+export async function update(env, log = console.log, { fangorn = fangornOf(env), step = FOLD_PER_RUN, perRun = CHANGES_PER_RUN, now = Date.now, force = false, atLeast = null } = {}) {
     const config = env.CONFIG, gate = await gatesOf(config), index = indexOf(env, fangorn, gate, perRun);
     const registry = fangorn.getRegistry(), head = await registry.clock();
+    const lagging = force && atLeast != null && head < BigInt(atLeast);
+    if (lagging) log(`waiting: the RPC is at block ${head}, woken for ${atLeast}`);
     // Where the gate starts: after the block the saved stitch is folded up to (saved in the same batch as its records),
     // or after the block an earlier run's gate found nothing up to (`checked`), whichever is later.
     const saved = await index.getMeta("stitch"), checked = await index.getMeta("checked");
@@ -130,7 +141,7 @@ export async function update(env, log = console.log, { fangorn = fangornOf(env),
     // filtered by repo name, whether one we follow did. (With publishers named, every run restitches.)
     const names = reposOf(config);
     // A prefix pattern (one ending in *, e.g. lb-*) can't be asked for by name: restitch every run then.
-    let moved = behind || config.publishers || !names || names.some((n) => n.endsWith("*"));
+    let moved = (force && !lagging) || behind || config.publishers || !names || names.some((n) => n.endsWith("*"));
     for (const repo of moved ? [] : names)
         if ((await registry.log({ repo }, from + 1n, head)).length) { moved = true; break; }
     // A new index starts from CHECKPOINT's stitch (src/core/checkpoint.js), not the log's first block. Not a repos
@@ -144,11 +155,14 @@ export async function update(env, log = console.log, { fangorn = fangornOf(env),
     // A repos index lists each repo by what its app holds, too: the gist of the MCP server its card names.
     const gists = await index.gistsMissing?.();
     if (gists) log(`gists asked ${gists}`);
+    let next = null;
+    const due = (t) => { next = next == null ? t : Math.min(next, t); };
     // The gate, before embedding: a refused record is never embedded. `verdicts` versions the view along with the root.
     if (gate) {
         const checker = await checkerOf(config, env.VALIDATOR);
         const { checked, refused } = await index.checkMissing((r, c) => checker.check(r, { ...c, file: fileOf(fangorn, r) }), CHECK_PER_RUN);
         if (checked) { log(`checked ${checked}, refused ${refused}`); await index.setMeta("verdicts", Date.now()); }
+        if (checked >= CHECK_PER_RUN) due(now()); // there may be more to check
     }
     // EMBED_CACHE (src/pool/embeds.js, set by src/pool/index.js): vectors other apps already made come from there, past the budget.
     // Rows indexed before the current embedText get their text made again (and their vector cleared), a page a run.
@@ -166,12 +180,18 @@ export async function update(env, log = console.log, { fangorn = fangornOf(env),
     // The gist, once this version's served records all have vectors (and no update is split over runs). Checked after
     // this run's embedding, so a repo that gets a record or two every run still gets one.
     const at = await index.getMeta("stitch"), version = at && `${at.root}:${(await index.getMeta("verdicts")) ?? ""}`;
-    if (index.gist && version && !(await index.getMeta("cursor"))) {
-        const was = await index.getMeta("centroids");
-        if (was?.version !== version && !(now() - (was?.computed ?? 0) < CENTROIDS_EVERY) && !(await index.unembedded())) {
-            const gist = await index.gist({ seed: at.root });
-            await index.setMeta("centroids", { version, root: at.root, computed: now(), ...gist });
-            log(`gist ${gist.k} clusters over ${gist.records} records`);
+    // A repos index has no unembedded(): a full embedding batch means there may be more.
+    const cursor = await index.getMeta("cursor"), unembedded = index.unembedded ? await index.unembedded() : n >= EMBED_PER_RUN;
+    if (at?.caughtUp === false || cursor || unembedded) due(now()); // a catch-up, a split update or embedding left over
+    if (index.gist && version && !cursor) {
+        const was = await index.getMeta("centroids"), held = (was?.computed ?? 0) + CENTROIDS_EVERY;
+        if (was?.version !== version && !unembedded) {
+            if (now() < held) due(held); // remade at most every CENTROIDS_EVERY: due then
+            else {
+                const gist = await index.gist({ seed: at.root });
+                await index.setMeta("centroids", { version, root: at.root, computed: now(), ...gist });
+                log(`gist ${gist.k} clusters over ${gist.records} records`);
+            }
         }
     }
     // The view to Fangorn, once per root (and per batch of verdicts): `published` moves only when it landed, so a
@@ -183,6 +203,8 @@ export async function update(env, log = console.log, { fangorn = fangornOf(env),
         log(`view published: ${await publishView(fangorn, config.publishView, view)}`);
         await index.setMeta("published", version);
     }
+    if (lagging) due(now());
+    return { next, lagging };
 }
 
 /**

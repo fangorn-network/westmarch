@@ -88,7 +88,7 @@ They are free, rate-limited, and a single point of failure for every index.
 | Deployment | Hostname | Code | Bindings | Runs | Est. cost |
 |---|---|---|---|---|---|
 | **fangorn-website** (portal) | `fangorn.network` | websites `fangorn/worker/index.js` + static site `dist/` | ASSETS; KV `GRANTS`, `DEPLOYS`; DO `METER` (class `Meter`); service `POOL` → westmarch-pool | per request | ≈ $0.30 per M requests beyond 10 M; KV writes $5 per M (≈3 per publish); Meter DO $0.15 per M requests (≈4 per publish) |
-| **westmarch-pool** | `<app>.fangorn.network` (Custom Domain per app), `<pool>/apps/<app>/…`, and `fangorn.network/apps/<app>/…` (proxied by the portal) | westmarch `src/pool/index.js` (deployed from `ops/pool/wrangler.json`) | DO `APPS` (class `App`), `DIRECTORY`, `EMBEDS`; AI | one alarm per app per minute + requests | ≈ $0.05–0.15 per app per month idle; the plan's DO allowance (400k GB-s) covers roughly the first 50–70 idle apps |
+| **westmarch-pool** | `<app>.fangorn.network` (Custom Domain per app), `<pool>/apps/<app>/…`, and `fangorn.network/apps/<app>/…` (proxied by the portal) | westmarch `src/pool/index.js` (deployed from `ops/pool/wrangler.json`) | DO `APPS` (class `App`), `DIRECTORY`, `EMBEDS`, `WATCHERS` (class `Watcher`); AI | one watcher alarm per network per minute; app runs per wake, plus a backstop every 6 h; requests | an idle app: its storage and ≈ 120 backstop runs a month; the chain is read once a minute per network, not per app |
 | **registry-sepolia** (dedicated) | `registry-sepolia.fangorn.network` | westmarch `src/indexer/index.js`, `CONFIG.index: "repos"`, `follow: ["*"]` | D1; AI; cron `* * * * *` | every minute | ≈ $0–1 per month (cron CPU within the plan; D1 rows) |
 | **other dedicated apps** (e.g. `watchroom-sepolia`) | `<name>[-sepolia].fangorn.network` | westmarch `src/indexer/index.js` via `deploy/deploy.sh` | D1; AI; cron; optional service `VALIDATOR` → `<name>-validator` | every minute | ≈ $0–0.25 per app per month beyond the plan |
 | **`<name>-validator`** | none (service binding only) | westmarch `src/indexer/validator.js` output | — | per checked record | per request |
@@ -100,9 +100,10 @@ They are free, rate-limited, and a single point of failure for every index.
 
 | Class | Instances | Holds | Cost driver |
 |---|---|---|---|
-| `App` | one per pooled app (`idFromName(name)`) | config, sealed gas key, gas status, its SQLite index (records, vectors, FTS5, meta), alarm | alarm every 60 s: ≈ 43k requests and a few thousand GB-s per month |
+| `App` | one per pooled app (`idFromName(name)`) | config, sealed gas key, gas status, its SQLite index (records, vectors, FTS5, meta), alarm | a run when its watcher wakes it (and every 60 s while it has work left), plus a backstop every 6 h (≈ 120 a month) |
 | `Directory` | one (`"directory"`) | every app: `name, created, owner, runtime (pool \| dedicated), url, meta (network, follow, publishPerDay, priced), paused` | per admin/route call |
 | `Embeds` | one (`"embeds"`) | shared embedding cache keyed by `sha256(model, prompt, text)` | one read and write per embedding batch; turns repeat embeddings into cache hits |
+| `Watcher` | one per network (`idFromName(network)`), started by any run of an app on it, by admin calls that put, resume or run one, and by `POST /_pool/watch` | block read up to, recent log entry ids, apps left to wake, totals | alarm every 60 s: a block-number read and one unfiltered registry log read per network (not per app); wakes the apps whose repos moved (`Directory.followers`) |
 
 **Durable Object inside fangorn-website:**
 
@@ -242,6 +243,7 @@ route runs and settled only if it answered without error.
 | POST | `/_pool/apps/<name>/pause\|resume\|run` | |
 | PUT/GET/DELETE | `/_pool/dedicated/<name>` | list a dedicated app (`url`, follow, network, `publishPerDay`, owner) for routing; the pool doesn't run it |
 | GET | `/_pool/routes?publisher=&repo=` | `{ routes }`: apps (pooled or dedicated, not paused) that follow that repo and publish |
+| GET/POST | `/_pool/watch` | operators only: `{ watchers }`, each network's watcher (block, last run, apps woken). POST starts any that aren't running |
 | GET | `/_pool/health` | **no auth**: `{ ok, commit, env, fangorn }` (`BUILD_COMMIT`, `ENVIRONMENT`, `FANGORN_URL`) |
 
 With `x-westmarch-owner: 0x…`, `/_pool/apps*` acts for that owner only: it lists their apps, a new app becomes
