@@ -363,6 +363,72 @@ test("owners: a front end acting for a person sees and changes only their apps, 
     expect(await (await asOwner(env, ALICE, "DELETE", "/_pool/apps/alice-shop")).json()).toEqual({ removed: "alice-shop" });
 });
 
+/** A step of a create that never answers: what's left when its caller goes away. `reached` resolves once it's asked. */
+function hangs() {
+    let reach;
+    const reached = new Promise((r) => { reach = r; });
+    return { reached, step: () => { reach(); return new Promise(() => {}); } };
+}
+
+test("a create cut off while its hostname or gas is set up: the app is already in its owner's list, and only theirs", async () => {
+    for (const at of ["hostname", "gas"]) {
+        const env = poolEnv(), { reached, step } = hangs();
+        const opts = at === "hostname" ? { cf: { ensure: step, remove: async () => {} } } : undefined;
+        if (at === "gas") env.GAS_CLIENTS = () => ({ balance: step, send: step });
+        const admin = (owner, method, path, body) => pool.fetch(new Request(`https://pool.workers.dev${path}`, {
+            method, headers: { authorization: `Bearer ${ADMIN_TOKEN}`, "content-type": "application/json", "x-westmarch-owner": owner }, ...(body && { body: JSON.stringify(body) }),
+        }), env, undefined, opts);
+        const names = async (owner) => (await (await admin(owner, "GET", "/_pool/apps")).json()).apps.map((a) => a.name);
+
+        admin(ALICE, "PUT", "/_pool/apps/mtg", { repos: ["mtg"], publishPerDay: 10, private: true }); // never answers
+        await reached;
+
+        expect(await names(ALICE), at).toEqual(["mtg"]);
+        expect(await names(BOB), at).toEqual([]);
+        for (const [m, p] of [["GET", ""], ["PUT", ""], ["POST", "/pause"], ["DELETE", ""]])
+            expect((await admin(BOB, m, `/_pool/apps/mtg${p}`, m === "PUT" ? { repos: ["blog"] } : undefined)).status, `${at}: ${m}${p}`).toBe(404);
+        expect(await (await admin(ALICE, "DELETE", "/_pool/apps/mtg")).json(), at).toEqual({ removed: "mtg" });
+        expect(await names(ALICE), at).toEqual([]);
+    }
+});
+
+test("an app the directory never listed, or listed with no owner, goes back to its owner when it's asked for, and to nobody else", async () => {
+    const made = async (listed) => {
+        const env = poolEnv();
+        await env.APPS.get("mtg").configure("mtg", { repos: ["mtg"], private: true }, { owner: ALICE }); // cut off before it was listed
+        if (listed) await env.DIRECTORY.get("directory").add("mtg", { paused: false }); // what pausing it used to leave: no owner
+        return env;
+    };
+    const names = async (env, owner) => (await (await asOwner(env, owner, "GET", "/_pool/apps")).json()).apps.map((a) => a.name);
+    for (const listed of [false, true]) {
+        // someone else asking first gets nothing, whatever they ask
+        for (const [m, p] of [["GET", ""], ["PUT", ""], ["POST", "/pause"], ["DELETE", ""]]) {
+            const env = await made(listed);
+            expect((await asOwner(env, BOB, m, `/_pool/apps/mtg${p}`, m === "PUT" ? { repos: ["blog"] } : undefined)).status, `${m}${p}`).toBe(404);
+            expect(await status(env, "mtg")).toMatchObject({ owner: ALICE, paused: false, config: { repos: ["mtg"] } });
+            expect(await names(env, BOB)).toEqual([]);
+        }
+        // a front end checking whether the name is taken (no owner) is enough to list it
+        const env = await made(listed);
+        expect(await names(env, ALICE)).toEqual([]);
+        expect(await status(env, "mtg")).toMatchObject({ owner: ALICE });
+        expect(await names(env, ALICE)).toEqual(["mtg"]);
+        // its owner can change it and keep it, and remove it
+        for (const [m, p, body] of [["POST", "/pause"], ["PUT", "", { repos: ["mtg", "cards"], private: true }]]) {
+            const env = await made(listed);
+            expect(await (await asOwner(env, ALICE, m, `/_pool/apps/mtg${p}`, body)).json()).toMatchObject({ owner: ALICE });
+            expect(await names(env, ALICE)).toEqual(["mtg"]);
+        }
+        expect(await (await asOwner(env, ALICE, "DELETE", "/_pool/apps/mtg")).json()).toEqual({ removed: "mtg" });
+        expect(await names(env, ALICE)).toEqual([]);
+    }
+    // an operator's unlisted app is the operator's: to a person, no app at all
+    const env = poolEnv();
+    await env.APPS.get("ops-app").configure("ops-app", { repos: ["shop"] });
+    expect((await asOwner(env, BOB, "DELETE", "/_pool/apps/ops-app")).status).toBe(404);
+    expect(await status(env, "ops-app")).toMatchObject({ owner: null });
+});
+
 test("routes: the pooled and dedicated apps that follow a publisher's repo and publish, minus paused ones", async () => {
     const env = poolEnv();
     await asOwner(env, ALICE, "PUT", "/_pool/apps/u-alice", { follow: [`${ALICE}/*`], publishPerDay: 100 });
