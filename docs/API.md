@@ -550,6 +550,7 @@ At most 5 MB decoded. Its CID is set as `payload.src`, overwriting any given one
 | `embedCache` | object \| null | yes | `{ hits, misses, written }` in the shared cache over its runs, or null without one. `misses` counts rows looked up, embedded or not yet |
 | `lastRun` | string \| null | yes | When its last run ended (ISO 8601) |
 | `lastError` | string \| null | yes | Why the last run failed, or null |
+| `waiting` | string | no | What the app is waiting for from the network's watcher (older log entries it's still reading), while it is. Not a failure: the watcher runs the app once they're there |
 | `gas` | object \| null | yes | The last top-up: `{ funded: txHash }`, `{ ok: balance }`, `{ skipped }` or `{ error }`, with `at`. Null for an app that doesn't publish |
 | `owner` | string \| null | yes | Its owner's address, or null for an operator's app |
 

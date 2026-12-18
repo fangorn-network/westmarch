@@ -1,7 +1,8 @@
 // One app in the pool: a Durable Object holding its config, sealed gas key and SQLite index. It serves the indexer's
 // routes (src/indexer/) over that index, and runs the indexer's `update` on an alarm instead of a cron: when the
 // network's watcher wakes it (src/pool/watcher.js: a followed repo moved), when a run left work or failed (no
-// sooner than RUN_EVERY ms), and otherwise every BACKSTOP_EVERY ms in case the watcher missed a move.
+// sooner than RUN_EVERY ms, and later each time it fails again), and otherwise every BACKSTOP_EVERY ms in case the
+// watcher missed a move.
 
 import { DurableObject } from "cloudflare:workers";
 import { indexer, update } from "../indexer/index.js";
@@ -10,12 +11,25 @@ import { d1OfSql } from "./sql.js";
 import { embedCache } from "./embeds.js";
 import { appEnv, configOf, newKey, openKey, sealerOf, RUN_EVERY } from "./tenant.js";
 import { gasStation, publishes } from "./control.js";
-import { networkOf } from "../indexer/env.js";
-import { startWatcher } from "./watcher.js";
+import { networkOf, fangornOf } from "../indexer/env.js";
+import { startWatcher, watcherOf } from "./watcher.js";
+import { auditLog, backoff, isLogMismatch, LogGone, sharedRegistry, Waiting } from "./log.js";
 
 const GAS_EVERY = 15 * 60_000;
 /** How often an app with nothing to do runs anyway, in case the watcher missed a move (env BACKSTOP_EVERY: ms). */
 export const BACKSTOP_EVERY = 6 * 60 * 60_000;
+/** The longest wait between runs while they keep failing (a wake still runs the app at once). */
+const MAX_BACKOFF = 30 * 60_000;
+// The most blocks folded a run (about 46 days of Base): the log comes from the watcher (src/pool/log.js), so this bounds
+// memory, not RPC calls.
+const STEP = 20_000_000n;
+// Runs in a row on a log that doesn't match the contract's before the watcher is asked to compare it with the chain.
+// Sooner, it may only be missing the newest entries, which its next read brings.
+const MISMATCHES = 3;
+// Runs that failed in a row, those of them on a mismatch, and what the last one was waiting for.
+const FAILURES = ["fails", "mismatches", "waiting"];
+// A watcher that hasn't read the chain for this long is stuck: an app's check of it (every BACKSTOP_EVERY) fails.
+const WATCHER_STALE = 30 * 60_000;
 
 const routes = indexer();
 
@@ -116,6 +130,7 @@ export class App extends DurableObject {
         // A changed config runs now: no watcher wakes it for repos it newly follows that last moved before. Not a wake:
         // update() restitches anyway when the follow patterns change.
         const changed = before != null && JSON.stringify(before) !== JSON.stringify(config);
+        if (changed) await this.ctx.storage.delete(FAILURES); // what failed was the old one
         if (!(await this.ctx.storage.get("paused")) && (changed || (await this.ctx.storage.getAlarm()) == null)) await this.ctx.storage.setAlarm(Date.now());
         return this.status();
     }
@@ -148,21 +163,25 @@ export class App extends DurableObject {
         return true;
     }
 
-    /** Runs now, unless paused (a wake). */
+    /**
+     * Runs now, unless paused (a wake), and has the network's watcher read the chain now: the run only sees the log the
+     * watcher has, and a publish just made is past it. The watcher wakes the app again when it finds one.
+     */
     async run() {
-        if (!(await this.ctx.storage.get("config"))) return null;
-        await this.wake();
+        const config = await this.ctx.storage.get("config");
+        if (!config) return null;
+        if (await this.wake()) await watcherOf(this.env, config.network).look().catch((e) => console.error(`westmarch: ${config.name}: ${e?.message ?? e}`));
         return this.status();
     }
 
     /**
      * When the next run is, after one that returned `ran` (src/indexer/index.js update: { next }, null if it failed).
-     * A failed run: in RUN_EVERY. Else at `ran.next`, kept between RUN_EVERY and the backstop from now; with no `next`,
-     * on the backstop.
+     * A failed run (`fails` in a row; 0 for one that's waiting): in RUN_EVERY, doubling up to MAX_BACKOFF. Else at `ran.next`, kept between
+     * RUN_EVERY and the backstop from now; with no `next`, on the backstop.
      */
-    nextRun(ran) {
+    nextRun(ran, fails = 1) {
         const now = Date.now(), soon = now + RUN_EVERY;
-        if (!ran) return soon;
+        if (!ran) return now + backoff(fails, RUN_EVERY, MAX_BACKOFF);
         const backstop = now + (Number(this.env.BACKSTOP_EVERY) || BACKSTOP_EVERY);
         return ran.next == null ? backstop : Math.min(Math.max(ran.next, soon), backstop);
     }
@@ -180,7 +199,7 @@ export class App extends DurableObject {
     /** Resume from the latest repo heads */
     async resume() {
         if (!(await this.ctx.storage.get("config"))) return null;
-        await this.ctx.storage.delete("paused");
+        await this.ctx.storage.delete(["paused", ...FAILURES]);
         await this.ctx.storage.setAlarm(Date.now());
         return this.status();
     }
@@ -190,7 +209,7 @@ export class App extends DurableObject {
      * @returns { name, owner, paused, stitch, records, embedCache, lastRun, gas }
      */
     async status() {
-        const s = await this.ctx.storage.get(["name", "owner", "config", "address", "hostname", "paused", "lastRun", "lastError", "gas", "openFailures", "lastOpenFailure"]);
+        const s = await this.ctx.storage.get(["name", "owner", "config", "address", "hostname", "paused", "lastRun", "lastError", "waiting", "gas", "openFailures", "lastOpenFailure"]);
         if (!s.get("config")) return null;
         const one = (q) => this.ctx.storage.sql.exec(q).toArray()[0];
         const meta = (k) => JSON.parse(one(`SELECT v FROM meta WHERE k = '${k}'`)?.v ?? "null");
@@ -202,7 +221,7 @@ export class App extends DurableObject {
             records: one("SELECT count(*) AS n FROM records").n, embedded: one("SELECT count(*) AS n FROM records WHERE vec IS NOT NULL").n,
             embedCache: meta("embedCache"),
             usage: { ...this.usage, dbBytes: this.ctx.storage.sql.databaseSize ?? null },
-            lastRun: s.get("lastRun") ?? null, lastError: s.get("lastError") ?? null,
+            lastRun: s.get("lastRun") ?? null, lastError: s.get("lastError") ?? null, ...(s.get("waiting") && { waiting: s.get("waiting") }),
             ...(s.get("config")?.private && { openFailures: s.get("openFailures") ?? 0, lastOpenFailure: s.get("lastOpenFailure") ?? null }),
             gas: s.get("gas") ? { ...s.get("gas"), at: new Date(s.get("gas").at).toISOString() } : null,
         };
@@ -230,6 +249,26 @@ export class App extends DurableObject {
         finally { this.usage.requestMs += Date.now() - t0; await this.saveUsage(); }
     }
 
+    /** The stitch the index is at, or null. */
+    stitch() { return JSON.parse(this.ctx.storage.sql.exec("SELECT v FROM meta WHERE k = 'stitch'").toArray()[0]?.v ?? "null"); }
+
+    /**
+     * Every BACKSTOP_EVERY, the app's own check on the watcher it takes its log from: throws if the watcher has stopped
+     * reading the chain, or if what it has since the app's stitch isn't the contract's log.
+     */
+    async audit(fangorn, watcher, name) {
+        if (Date.now() - ((await this.ctx.storage.get("auditAt")) ?? 0) < (Number(this.env.BACKSTOP_EVERY) || BACKSTOP_EVERY) - RUN_EVERY) return;
+        const readAt = (await watcher.status())?.log.readAt, stitch = this.stitch();
+        if (readAt != null && Date.now() - readAt > WATCHER_STALE) throw new Error(`the network's watcher hasn't read the chain since ${new Date(readAt).toISOString()}`);
+        try { if (stitch?.stitch) await auditLog(fangorn, stitch.stitch); }
+        catch (e) {
+            // An idle app's stitch can be older than the RPC's oldest log: nothing to check against, and nothing wrong.
+            if (!(e instanceof LogGone)) throw e;
+            console.log(`${name}: log not checked: ${e.message}`);
+        }
+        await this.ctx.storage.put("auditAt", Date.now());
+    }
+
     /** One run of the app's update, then the next alarm. A removed or paused app stops here. */
     async alarm() {
         const env = await this.appEnv();
@@ -238,20 +277,43 @@ export class App extends DurableObject {
         await startWatcher(this.env, env.CONFIG.network); // a no-op while it's running; how a stopped or new one starts
         this.usage.runs++;
         const t0 = Date.now();
-        let ran = null;
+        let ran = null, fails = 0;
         try {
-            ran = await update(env, (m) => console.log(`${name}: ${m}`), { ...this.runOpts, ...(woken && { force: true, atLeast: wokenAt }) });
+            const watcher = watcherOf(this.env, env.CONFIG.network);
+            const opts = this.runOpts ?? { fangorn: fangornOf(env, { registry: sharedRegistry(fangornOf(env).getRegistry(), watcher, name) }), step: STEP };
+            ran = await update(env, (m) => console.log(`${name}: ${m}`), { ...opts, ...(woken && { force: true, atLeast: wokenAt }) });
             // Done with the wake unless another came in while it ran or its RPC lags `wokenAt`. (A failed run keeps it
             // too: the next run is forced again.)
             if (woken && !ran.lagging && (await this.ctx.storage.get("woken")) === woken) await this.ctx.storage.delete(["woken", "wokenAt"]);
             await this.ctx.storage.put("lastRun", new Date().toISOString());
-            await this.ctx.storage.delete("lastError");
 
             const gas = await this.ctx.storage.get("gas");
             if (Date.now() - (gas?.at ?? 0) > (Number(this.env.GAS_EVERY) || GAS_EVERY)) await this.fund();
+
+            // After what the run did is settled: a failed check fails the run, but doesn't undo it.
+            await this.audit(opts.fangorn, watcher, name);
+            await this.ctx.storage.delete(["lastError", ...FAILURES]);
         } catch (e) {
+            ran = null;
+            if (!(await this.ctx.storage.get("config"))) return; // removed while this run was out: nothing of it is kept
+            if (e instanceof Waiting) {
+                // The watcher wakes it when the log is there; RUN_EVERY is in case that doesn't arrive.
+                console.log(`${name}: waiting: ${e.message}`);
+                await this.ctx.storage.put({ lastRun: new Date().toISOString(), waiting: e.message });
+                return;
+            }
             console.error(`${name}: ${e?.stack ?? e}`);
-            await this.ctx.storage.put({ lastRun: new Date().toISOString(), lastError: String(e?.message ?? e) });
+            fails = ((await this.ctx.storage.get("fails")) ?? 0) + 1;
+            await this.ctx.storage.put({ lastRun: new Date().toISOString(), lastError: String(e?.message ?? e), fails });
+            await this.ctx.storage.delete("waiting");
+            if (isLogMismatch(e)) {
+                // The next run restitches whatever the gate says: it may have passed over the entry that's missing.
+                if (!(await this.ctx.storage.get("woken"))) await this.ctx.storage.put("woken", 1);
+                const mismatches = ((await this.ctx.storage.get("mismatches")) ?? 0) + 1, stitch = this.stitch();
+                await this.ctx.storage.put("mismatches", mismatches);
+                if (mismatches >= MISMATCHES)
+                    await watcherOf(this.env, env.CONFIG.network).askRepair(name, stitch ? (BigInt(stitch.t) + 1n).toString() : null).catch((x) => console.error(`${name}: ${x?.message ?? x}`));
+            }
         } finally {
             this.usage.runMs += Date.now() - t0;
             if (await this.ctx.storage.get("config")) await this.saveUsage();
@@ -261,7 +323,7 @@ export class App extends DurableObject {
             ) {
                 // Inside a running alarm handler getAlarm() is null until something sets one, so an alarm here was set
                 // while this run was out (a wake, a changed config, a resume): kept if it's sooner.
-                const set = await this.ctx.storage.getAlarm(), next = this.nextRun(ran);
+                const set = await this.ctx.storage.getAlarm(), next = this.nextRun(ran, fails);
                 await this.ctx.storage.setAlarm(set != null ? Math.min(set, next) : next);
             }
         }
