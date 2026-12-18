@@ -26,6 +26,23 @@ async function fleet(env, directory, owner) {
     return { apps, ...(!owner && { embedCache: (await embedsOf(env)?.stats()) ?? null }) };
 }
 
+/** What the directory keeps of an app, from its status. `owner` null or undefined leaves the entry's as it is. */
+const listing = (s, owner) => ({ owner, runtime: "pool", url: s.hostname ? `https://${s.hostname}` : null, meta: metaOf(s.config), paused: s.paused });
+
+/**
+ * `name`'s directory entry. The app is made before it's listed, in two Durable Objects, so a create cut off in between
+ * (its caller went away) leaves an app nobody's list has, and an update of one could list it with no owner. The app
+ * itself knows whose it is: such an entry is put right here, from the app, before anyone's claim to it is checked.
+ */
+async function entryOf(directory, app, name) {
+    const entry = await directory.get(name);
+    if (entry?.owner || entry?.runtime === "dedicated") return entry;
+    const s = await app.status();
+    if (!s || (entry && !s.owner)) return entry; // no such app, or an operator's, listed as one
+    await directory.add(name, listing(s, s.owner));
+    return directory.get(name);
+}
+
 const badName = (name) => !NAME.test(name) || RESERVED.has(name);
 const nameError = (name) => json({ error: `app name "${name}": lowercase letters, digits and dashes, not reserved` }, 400);
 
@@ -36,7 +53,7 @@ export async function admin(req, env, name, action, { cf = domainsOn(env) && dom
     const directory = env.DIRECTORY.get(env.DIRECTORY.idFromName("directory"));
     if (!name) return req.method === "GET" ? json(await fleet(env, directory, owner)) : json({ error: "GET" }, 405);
     if (badName(name)) return nameError(name);
-    const app = env.APPS.get(env.APPS.idFromName(name)), entry = await directory.get(name);
+    const app = env.APPS.get(env.APPS.idFromName(name)), entry = await entryOf(directory, app, name);
     // Another owner's app (or an operator's) is, to an owner, no app at all.
     const theirs = !owner || !entry || entry.owner === owner;
     const found = (s) => (s && theirs ? json({ ...s, owner: entry?.owner ?? owner ?? null }) : json({ error: "no such app" }, 404));
@@ -67,15 +84,22 @@ export async function admin(req, env, name, action, { cf = domainsOn(env) && dom
     let status;
     try { status = await app.configure(name, input, { owner: entry?.owner ?? owner }); }
     catch (e) { return json({ error: String(e?.message ?? e) }, 400); }
+    // Listed as its owner's at once, before the slow steps below (Cloudflare's API, a gas transaction): a caller who goes
+    // away during those still has an app they can see and remove.
+    const holder = entry?.owner ?? status.owner;
+    await directory.add(name, listing(status, holder));
     // Its hostname: on failure the app still runs, by path, and the error says why.
     if (cf && !status.hostname && new URL(req.url).searchParams.get("hostname") !== "none") {
-        try { await app.setHostname(await cf.ensure(name)); status = await app.status(); }
+        try {
+            await app.setHostname(await cf.ensure(name));
+            status = await app.status();
+            await directory.add(name, listing(status, holder));
+        }
         catch (e) { status = { ...status, hostnameError: String(e?.message ?? e) }; }
     }
     if (isNew) { const gas = await app.fund(); if (gas) status = { ...status, gas }; }
-    await directory.add(name, { owner: isNew ? owner : undefined, runtime: "pool", url: status.hostname ? `https://${status.hostname}` : null, meta: metaOf(status.config), paused: status.paused });
     await startWatcher(env, status.config.network);
-    return json({ ...status, owner: entry?.owner ?? owner ?? null });
+    return json({ ...status, owner: holder ?? null });
 }
 
 /**

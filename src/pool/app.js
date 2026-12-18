@@ -187,16 +187,16 @@ export class App extends DurableObject {
 
     /**
      * Get the status of the app
-     * @returns { name, paused, stitch, records, embedCache, lastRun, gas }
+     * @returns { name, owner, paused, stitch, records, embedCache, lastRun, gas }
      */
     async status() {
-        const s = await this.ctx.storage.get(["name", "config", "address", "hostname", "paused", "lastRun", "lastError", "gas", "openFailures", "lastOpenFailure"]);
+        const s = await this.ctx.storage.get(["name", "owner", "config", "address", "hostname", "paused", "lastRun", "lastError", "gas", "openFailures", "lastOpenFailure"]);
         if (!s.get("config")) return null;
         const one = (q) => this.ctx.storage.sql.exec(q).toArray()[0];
         const meta = (k) => JSON.parse(one(`SELECT v FROM meta WHERE k = '${k}'`)?.v ?? "null");
         const stitch = meta("stitch"), alarm = await this.ctx.storage.getAlarm();
         return {
-            name: s.get("name"), config: s.get("config"), wallet: s.get("address"), hostname: s.get("hostname") ?? null,
+            name: s.get("name"), owner: s.get("owner") ?? null, config: s.get("config"), wallet: s.get("address"), hostname: s.get("hostname") ?? null,
             paused: Boolean(s.get("paused")), nextRun: alarm ? new Date(alarm).toISOString() : null,
             stitch: stitch && { root: stitch.root ?? null, block: stitch.t, caughtUp: stitch.caughtUp !== false },
             records: one("SELECT count(*) AS n FROM records").n, embedded: one("SELECT count(*) AS n FROM records WHERE vec IS NOT NULL").n,
