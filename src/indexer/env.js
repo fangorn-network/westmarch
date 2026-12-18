@@ -10,7 +10,7 @@ export const networkOf = (env) => deployedNetwork(env.CONFIG.network ?? "baseSep
 
 // leanCars: read a CAR without its records and fetch them only when needed. Reading a 50k-record CAR whole takes
 // ~330 MB; a Worker has 128.
-export const fangornOf = (env) => Fangorn.create({ privateKey: env.INDEXER_KEY, config: networkOf(env), storage: { signedUrl: {} }, leanCars: true });
+export const fangornOf = (env, opts) => Fangorn.create({ privateKey: env.INDEXER_KEY, config: networkOf(env), storage: { signedUrl: {} }, leanCars: true, ...opts });
 
 /** Set by the pool (and stripped from what clients send): the app's public base URL when it's served under a path. */
 export const ORIGIN_HEADER = "x-westmarch-origin";

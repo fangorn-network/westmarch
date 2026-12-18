@@ -103,7 +103,7 @@ They are free, rate-limited, and a single point of failure for every index.
 | `App` | one per pooled app (`idFromName(name)`) | config, sealed gas key, gas status, its SQLite index (records, vectors, FTS5, meta), alarm | a run when its watcher wakes it (and every 60 s while it has work left), plus a backstop every 6 h (≈ 120 a month) |
 | `Directory` | one (`"directory"`) | every app: `name, created, owner, runtime (pool \| dedicated), url, meta (network, follow, publishPerDay, priced), paused` | per admin/route call |
 | `Embeds` | one (`"embeds"`) | shared embedding cache keyed by `sha256(model, prompt, text)` | one read and write per embedding batch; turns repeat embeddings into cache hits |
-| `Watcher` | one per network (`idFromName(network)`), started by any run of an app on it, by admin calls that put, resume or run one, and by `POST /_pool/watch` | block read up to, recent log entry ids, apps left to wake, totals | alarm every 60 s: a block-number read and one unfiltered registry log read per network (not per app); wakes the apps whose repos moved (`Directory.followers`) |
+| `Watcher` | one per network (`idFromName(network)`), started by any run of an app on it, by admin calls that put, resume or run one, and by `POST /_pool/watch` | the registry's update log (from the oldest block an app needed), block read up to, apps left to wake, totals | alarm every 60 s: a block-number read and one unfiltered registry log read per network (not per app); wakes the apps whose repos moved (`Directory.followers`), and serves them the log (`src/pool/log.js`), reading older entries when one needs them and comparing kept ones with the chain when an app's log root doesn't match. `run` on an app makes it read at once |
 
 **Durable Object inside fangorn-website:**
 
@@ -243,7 +243,7 @@ route runs and settled only if it answered without error.
 | POST | `/_pool/apps/<name>/pause\|resume\|run` | |
 | PUT/GET/DELETE | `/_pool/dedicated/<name>` | list a dedicated app (`url`, follow, network, `publishPerDay`, owner) for routing; the pool doesn't run it |
 | GET | `/_pool/routes?publisher=&repo=` | `{ routes }`: apps (pooled or dedicated, not paused) that follow that repo and publish |
-| GET/POST | `/_pool/watch` | operators only: `{ watchers }`, each network's watcher (block, last run, apps woken). POST starts any that aren't running |
+| GET/POST | `/_pool/watch` | operators only: `{ watchers }`, each network's watcher (block, kept log, last run, apps woken). POST starts any that aren't running |
 | GET | `/_pool/health` | **no auth**: `{ ok, commit, env, fangorn }` (`BUILD_COMMIT`, `ENVIRONMENT`, `FANGORN_URL`) |
 
 With `x-westmarch-owner: 0x…`, `/_pool/apps*` acts for that owner only: it lists their apps, a new app becomes

@@ -151,6 +151,7 @@ The admin API is in [docs/API.md#the-pool](docs/API.md#the-pool).
 - **Shared embeddings.** With the `EMBEDS` binding, a vector made once for a text is reused by every app that embeds the same text with the same model ([src/pool/embeds.js](src/pool/embeds.js)). It's one Durable Object's SQLite, not KV: a KV write costs five times as much, and the free plan allows 1,000 a day. Cache hits don't count against a run's budget of 100 embeddings, so an app following repos another app already indexed catches up much faster.
 - **Config** is the same as the per-app Worker's, minus what needs a deploy of its own: `rules` (check code; inline schemas work) and `index: "repos"` (the registry stays its own Worker). `x402` works: each app's priced routes are paid for as on a Worker of its own ([src/indexer/paywall.js](src/indexer/paywall.js)).
 - **Gas.** An app that publishes (`publishPerDay` or `publishView`) gets its wallet topped up from `FUNDER_KEY` (Base Sepolia) or `FUNDER_KEY_BASE` (Base): when it's made, and on its runs (at most every `GAS_EVERY` ms, 15 minutes) when it's under `GAS_MIN` ether (0.0005), by `GAS_TOPUP` (0.001). Its status says what happened last.
+- **Chain reads.** One `Watcher` per network reads the registry's update log once a minute and keeps it; apps take the log from there ([src/pool/log.js](src/pool/log.js)) and check it against the contract's log root. So log reads don't grow with the number of apps. With `REGISTRY_RPC_URL` set, the watcher of that RPC's chain reads through it; otherwise it uses the network's public RPC. When that one fails, the public one is used for ten minutes. An app that needs older entries than are kept waits while the watcher reads them, and is then run; one whose index doesn't match the contract's log root has the watcher compare that stretch with the chain again. Every `BACKSTOP_EVERY` each app checks the kept log against the contract itself. `GET /_pool/watch` shows how far back the kept log goes, when the chain was last read and the last errors.
 - **Cost.** An idle app still runs every minute: about 43k alarms a month, with a few rows written and a second or two of Durable Object time each. That, not storage or embedding, is most of what an app costs, and on the free plan it's what limits how many apps fit.
 
 Deploy it: copy [deploy/pool.wrangler.example.json](deploy/pool.wrangler.example.json) into a project that depends on westmarch, set `POOL_SERVICE` to the Worker's name and `CF_ACCOUNT_ID` to its account, then:
@@ -160,6 +161,7 @@ openssl rand -hex 32 | wrangler secret put MASTER_KEY     # seals each app's gas
 openssl rand -hex 32 | wrangler secret put ADMIN_TOKEN
 wrangler secret put CF_API_TOKEN                          # optional, for hostnames: Workers Scripts edit, Zone read, DNS edit, Workers Routes edit
 wrangler secret put FUNDER_KEY                            # optional, tops up publishing apps' gas on Base Sepolia (FUNDER_KEY_BASE: Base)
+wrangler secret put REGISTRY_RPC_URL                      # optional, an RPC of your own for the watcher's log reads (50,000 blocks at a time)
 wrangler deploy
 ```
 
@@ -230,6 +232,7 @@ this repo.
 | | [validator.js](src/indexer/validator.js) | deploy time: schemas inlined, rule hooks built into the `<name>-validator` Worker |
 | `pool/` | [index.js](src/pool/index.js) | the pool Worker (wrangler's `main`): routes requests to apps and `/_pool/*` |
 | | [app.js](src/pool/app.js) | `App`: one Durable Object per app: config, sealed gas key, SQLite index, alarm |
+| | [watcher.js](src/pool/watcher.js), [log.js](src/pool/log.js) | `Watcher`: reads each network's update log once, keeps it for the apps, and wakes the ones whose repos moved |
 | | [directory.js](src/pool/directory.js) | `Directory`: the list of apps and dedicated Workers, each with its owner and routing |
 | | [admin.js](src/pool/admin.js) | the admin API: apps, dedicated listings, publish routes |
 | | [control.js](src/pool/control.js) | owner scoping (`x-westmarch-owner`), which apps take a publish, the gas station |

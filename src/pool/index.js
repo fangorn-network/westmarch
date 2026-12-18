@@ -35,7 +35,7 @@
 // Bindings: APPS (class App), DIRECTORY (class Directory), EMBEDS (class Embeds; optional), WATCHERS (class Watcher),
 // AI. Secrets ADMIN_TOKEN,
 // MASTER_KEY (32 bytes, hex: seals each app's gas key), CF_API_TOKEN (optional: hostnames), FUNDER_KEY and
-// FUNDER_KEY_BASE (optional: gas). Vars POOL_ZONE, POOL_SERVICE, CF_ACCOUNT_ID, and optionally FANGORN_URL (the fangorn.network apps call for grants and
+// FUNDER_KEY_BASE (optional: gas), REGISTRY_RPC_URL (optional: the RPC the watcher of its chain reads the log through). Vars POOL_ZONE, POOL_SERVICE, CF_ACCOUNT_ID, and optionally FANGORN_URL (the fangorn.network apps call for grants and
 // signatures; default production), DEPLOYMENT (JSON: another deployment of the network, e.g. a local sandbox chain;
 // src/indexer/index.js deployedNetwork), CHECKPOINT (a registry's /repos URL on the same network, e.g.
 // https://registry-sepolia.fangorn.network/repos: a new app's index starts from its stitch, src/core/checkpoint.js; set

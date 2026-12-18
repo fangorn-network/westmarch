@@ -1,9 +1,10 @@
 import { test, expect } from "vitest";
-import { memoryNetwork } from "@fangorn-network/sdk/lib/test/testbed.js";
+import { memoryNetwork, MemRegistry } from "@fangorn-network/sdk/lib/test/testbed.js";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { timingSafeEqual } from "node:crypto";
 import pool, { App, Directory, Embeds, Watcher } from "./index.js";
 import { BACKSTOP_EVERY } from "./app.js";
+import { sharedRegistry } from "./log.js";
 import { RUN_EVERY } from "./tenant.js";
 import { configOf, newKey, openKey, routeOf, repoKeys } from "./tenant.js";
 import { sealer, isSealed } from "../core/seal.js";
@@ -743,20 +744,20 @@ test("an app runs again in RUN_EVERY while it has work left; a woken run that fa
     const net = memoryNetwork();
     const [alice, indexer] = await Promise.all([net.client(), net.client()]);
     await alice.initRepo("shop");
-    await alice.uploadBatch("shop", Array.from({ length: 130 }, (_, i) => ({ id: `item-${i}`, type: "item", payload: { title: `item number ${i}` } })));
+    await alice.uploadBatch("shop", Array.from({ length: 430 }, (_, i) => ({ id: `item-${i}`, type: "item", payload: { title: `item number ${i}` } })));
     const env = poolEnv({ cache: false });
     await call(env, "PUT", "/_pool/apps/shop", { repos: ["shop"] });
     const shop = await env.APPS.instance("shop");
     shop.runOpts = { fangorn: indexer };
 
-    // 130 records, 100 embedded a run: the next run is in a minute, and the one after that waits for the backstop.
+    // 430 records, 400 embedded a run: the next run is in a minute, and the one after that waits for the backstop.
     await shop.alarm();
-    expect(await status(env, "shop")).toMatchObject({ records: 130, embedded: 100 });
+    expect(await status(env, "shop")).toMatchObject({ records: 430, embedded: 400 });
     let next = (await alarmsOf(env, "shop")).shop;
     expect(next).toBeGreaterThan(RUN_EVERY - 5_000);
     expect(next).toBeLessThanOrEqual(RUN_EVERY);
     await shop.alarm();
-    expect(await status(env, "shop")).toMatchObject({ embedded: 130 });
+    expect(await status(env, "shop")).toMatchObject({ embedded: 430 });
     expect((await alarmsOf(env, "shop")).shop).toBeGreaterThan(BACKSTOP_EVERY - 5_000);
 
     // Woken, and the run fails: the wake stays (the retry restitches too), and the retry is in RUN_EVERY, not now.
@@ -948,4 +949,539 @@ test("an app the watcher couldn't wake is woken by a later watcher run", async (
     await watcher.alarm();
     expect(await blog.ctx.storage.get("woken")).toBe(1);
     expect(await shop.ctx.storage.get("woken")).toBe(1); // not woken twice
+});
+
+
+// The shared log (src/pool/log.js): the watcher reads the registry's log once, and every app's run takes it from there.
+
+/** `n` apps, each following its own repo, on the watcher's log; `reads` is every log read that reached the chain. */
+async function sharedPool(n) {
+    const net = memoryNetwork(), reads = [], rpc = { fail: null, hide: null };
+    const alice = await net.client();
+    class Counted extends MemRegistry {
+        async log(filter, from, to) {
+            reads.push({ by: this.by, from, to });
+            const error = rpc.fail?.(from, to);
+            if (error) throw new Error(error === true ? "429" : error);
+            return (await super.log(filter, from, to)).filter((e) => !rpc.hide?.(e));
+        }
+        // The ledger keeps a root per entry; the tests also move its clock on without one.
+        async logRoot(at = this.ledger.t) { return this.ledger.logRoots[this.ledger.entries.filter((e) => e.t <= at).length]; }
+    }
+    const client = (by, wrap = (r) => r) => net.client(undefined, function (...a) { return wrap(Object.assign(new Counted(...a), { by })); });
+    const env = poolEnv(), apps = [];
+    const add = async (name, config) => {
+        await call(env, "PUT", `/_pool/apps/${name}`, config);
+        const app = await env.APPS.instance(name);
+        app.runOpts = { fangorn: await client("app", (r) => sharedRegistry(r, env.WATCHERS.get("baseSepolia"), name)), step: 2n ** 52n };
+        return app;
+    };
+    for (let i = 0; i < n; i++) {
+        await alice.initRepo(`repo-${i}`);
+        await alice.uploadBatch(`repo-${i}`, [{ id: "one", type: "item", payload: { title: `one of ${i}` } }]);
+        apps.push(await add(`app-${i}`, { repos: [`repo-${i}`] }));
+    }
+    const watcher = await env.WATCHERS.instance("baseSepolia");
+    watcher.runOpts = { fangorn: await client("watcher") };
+    const log = async () => (await watcher.status()).log;
+    const publish = (repo, id) => alice.uploadBatch(repo, [{ id, type: "item", payload: { title: id } }]);
+    return { net, alice, env, apps, watcher, reads, rpc, log, add, publish };
+}
+/** How long until a Durable Object's next alarm (ms). */
+const waitOf = async (o) => (await o.ctx.storage.getAlarm()) - Date.now();
+const failuresOf = async (o) => Object.fromEntries(await o.ctx.storage.get(["fails", "mismatches", "waiting"]));
+
+test("apps read the log from the watcher: the chain's log is read once, however many apps there are", async () => {
+    const { env, apps, watcher, reads, log, publish } = await sharedPool(5);
+    // Before the watcher's first read an app waits; it doesn't read the chain itself.
+    await apps[0].alarm();
+    expect(await status(env, "app-0")).toMatchObject({ records: 0, lastError: null, waiting: expect.stringContaining("hasn't read the chain yet") });
+    await watcher.alarm();
+    for (const app of apps) await app.alarm();
+    for (let i = 0; i < 5; i++) {
+        expect(await status(env, `app-${i}`)).toMatchObject({ records: 1, lastError: null });
+        expect(await status(env, `app-${i}`)).not.toHaveProperty("waiting");
+    }
+    expect(reads.filter((r) => r.by === "app")).toEqual([]);
+    expect(reads.length).toBe(1);
+    expect((await log()).entries).toBeGreaterThanOrEqual(5);
+
+    await publish("repo-3", "two");
+    await watcher.alarm();
+    await apps[3].alarm();
+    expect(await status(env, "app-3")).toMatchObject({ records: 2, lastError: null });
+    expect(reads.filter((r) => r.by === "app")).toEqual([]);
+});
+
+test("an app that needs older log waits without failing, and is woken as soon as it's read", async () => {
+    const { net, env, apps: [app], watcher, log } = await sharedPool(1);
+    net.ledger.t += 400_000n; // 8 windows since the app's repo last moved
+    await watcher.alarm();
+    for (let i = 0; i < 4; i++) await app.alarm();
+    expect(await failuresOf(app)).toEqual({ waiting: expect.stringContaining("still reading the log from block") });
+    expect(await status(env, "app-0")).toMatchObject({ lastError: null });
+    expect(await waitOf(app)).toBeGreaterThan(50_000); // a minute, not a backoff: but it won't come to that
+    expect(await waitOf(watcher)).toBeLessThanOrEqual(1_000); // it's asked for now, not in a minute
+    await watcher.alarm();
+    expect(await log()).toMatchObject({ waiting: 1 });
+    expect(await waitOf(app)).toBeGreaterThan(50_000);
+    await watcher.alarm();
+    expect(await log()).toMatchObject({ waiting: 0, wanted: null });
+    expect(await waitOf(app)).toBeLessThanOrEqual(0);
+    await app.alarm();
+    expect(await status(env, "app-0")).toMatchObject({ records: 1, lastError: null });
+    expect(await failuresOf(app)).toEqual({});
+});
+
+test("older entries are read back a window at a time: a rate limit partway keeps what was read, and the wait grows only without progress", async () => {
+    const { net, env, apps: [app], watcher, reads, rpc, log } = await sharedPool(1);
+    net.ledger.t += 400_000n;
+    await watcher.alarm();
+    await app.alarm();
+    const start = BigInt((await log()).from);
+
+    // The RPC serves one window a run, then refuses: each run gets further, so the wait stays the first one.
+    let served;
+    rpc.fail = (_, to) => to < start && served++ >= 1;
+    for (let i = 1; i <= 4; i++) {
+        served = 0;
+        await watcher.ctx.storage.put("fillAt", 0);
+        await watcher.alarm();
+        expect(BigInt((await log()).from)).toBe(start - BigInt(i) * 50_000n);
+        expect(await watcher.ctx.storage.get("fillFails")).toBe(1);
+        expect(await waitOf(watcher)).toBeLessThanOrEqual(20_000);
+    }
+    expect(await log()).toMatchObject({ error: "429" });
+    expect(await watcher.status()).toMatchObject({ lastError: null }); // the newest entries are still read
+    const before = reads.length;
+    await watcher.alarm(); // not tried again before its wait is over
+    expect(reads.slice(before).every((r) => r.to >= start)).toBe(true);
+
+    // Refused outright, it waits longer each time.
+    rpc.fail = (_, to) => to < start;
+    for (let i = 0; i < 5; i++) { await watcher.ctx.storage.put("fillAt", 0); await watcher.alarm(); }
+    expect((await watcher.ctx.storage.get("fillAt")) - Date.now()).toBeGreaterThan(2 * 60_000);
+
+    // Served again: it goes on from where it stopped, and the app catches up.
+    rpc.fail = null;
+    await watcher.ctx.storage.put("fillAt", 0);
+    reads.length = 0;
+    await watcher.alarm();
+    expect(reads.every((r) => r.to < start - 200_000n || r.to >= start)).toBe(true);
+    expect(await waitOf(app)).toBeLessThanOrEqual(0);
+    await app.alarm();
+    expect(await status(env, "app-0")).toMatchObject({ records: 1, lastError: null });
+});
+
+test("an RPC that prunes old logs: what it has is read, an app that needs more is told, and others aren't held up", async () => {
+    const { net, alice, env, apps: [old], watcher, rpc, log, add, publish } = await sharedPool(1);
+    net.ledger.t += 100_000n;
+    await alice.initRepo("later");
+    await publish("later", "one");
+    const first = net.ledger.t - 10n; // the RPC's oldest block
+    net.ledger.t += 170_000n;
+    const later = await add("later", { repos: ["later"] });
+    rpc.fail = (from) => from < first && `pruned history unavailable: requested ${from}, earliest available ${first}`;
+    await watcher.alarm();
+    await old.alarm(); // from block 0: gone
+    await watcher.alarm();
+    expect(await log()).toMatchObject({ floor: first.toString(), error: null });
+    await old.alarm();
+    expect((await status(env, "app-0")).lastError).toMatch(new RegExp(`no log before block ${first}`));
+
+    // The later app's index stopped within what the RPC has.
+    await watcher.readLog("later", {}, first + 5n, net.ledger.t, null);
+    await watcher.alarm();
+    expect(BigInt((await log()).from)).toBeLessThanOrEqual(first + 5n);
+    expect(BigInt((await log()).from)).toBeGreaterThanOrEqual(first);
+    expect(await log()).toMatchObject({ error: null });
+    expect(await waitOf(later)).toBeLessThanOrEqual(0); // woken
+    // A want nobody renews is dropped.
+    await watcher.want("gone", first);
+    watcher.rows("UPDATE wants SET asked = 0 WHERE app = 'gone'");
+    expect((await log()).wanted).toBeNull();
+});
+
+test("a watcher and an app that keep failing wait longer each time, and go back to normal once they work", async () => {
+    const { apps: [app], watcher, rpc } = await sharedPool(1);
+    rpc.fail = () => true;
+    app.runOpts = { fangorn: { getRegistry: () => { throw new Error("rpc down"); } } };
+    for (const o of [watcher, app]) {
+        await o.alarm();
+        expect(await waitOf(o)).toBeLessThanOrEqual(60_000);
+        for (let i = 0; i < 4; i++) await o.alarm();
+        expect(await waitOf(o)).toBeGreaterThan(4.9 * 60_000); // 5 in a row: 16 minutes (10 at most for the watcher), less up to half
+    }
+    // An app that asks for log meanwhile doesn't cut the watcher's wait short.
+    await watcher.want("app-0", 0n);
+    expect(await waitOf(watcher)).toBeGreaterThan(4.8 * 60_000);
+    rpc.fail = null;
+    await watcher.alarm();
+    expect(await waitOf(watcher)).toBeLessThanOrEqual(60_000);
+    expect(await watcher.ctx.storage.get("fails")).toBeUndefined();
+});
+
+test("a new config, or a resume, forgets earlier failures; a removed app's last run leaves nothing behind", async () => {
+    const { env, apps: [app] } = await sharedPool(1);
+    const broken = { fangorn: { getRegistry: () => { throw new Error("rpc down"); } } };
+    app.runOpts = broken;
+    for (let i = 0; i < 7; i++) await app.alarm();
+    expect(await failuresOf(app)).toEqual({ fails: 7 });
+    await call(env, "PUT", "/_pool/apps/app-0", { repos: ["repo-0", "more"] });
+    expect(await failuresOf(app)).toEqual({});
+    await app.alarm();
+    expect(await waitOf(app)).toBeLessThanOrEqual(60_000);
+    await call(env, "POST", "/_pool/apps/app-0/pause");
+    await call(env, "POST", "/_pool/apps/app-0/resume");
+    expect(await failuresOf(app)).toEqual({});
+    app.runOpts = { fangorn: { getRegistry: () => ({ clock: async () => { await app.remove(); throw new Error("rpc down"); } }) } };
+    await app.alarm();
+    expect((await app.ctx.storage.list()).size).toBe(0);
+    expect(await app.ctx.storage.getAlarm()).toBeNull();
+});
+
+test("run now, after a publish, has the watcher read the chain now: the publish is indexed without waiting a minute", async () => {
+    const { env, apps: [app], watcher, publish, rpc } = await sharedPool(1);
+    await watcher.alarm();
+    await app.alarm();
+    await publish("repo-0", "two");
+    expect(await waitOf(watcher)).toBeGreaterThan(50_000);
+    // Moments after a read it waits a little, so a burst of publishes doesn't make a burst of reads.
+    for (let i = 0; i < 20; i++) await call(env, "POST", "/_pool/apps/app-0/run");
+    expect(await waitOf(watcher)).toBeGreaterThan(8_000);
+    expect(await waitOf(watcher)).toBeLessThanOrEqual(10_000);
+    await watcher.ctx.storage.put("readAt", Date.now() - 30_000);
+    await call(env, "POST", "/_pool/apps/app-0/run");
+    expect(await waitOf(watcher)).toBeLessThanOrEqual(0);
+    await app.alarm(); // before the watcher got there: nothing new yet
+    expect(await status(env, "app-0")).toMatchObject({ records: 1 });
+    // The first read reaches a backend that doesn't have it yet: it looks again within seconds.
+    rpc.hide = (e) => e.t === 3n;
+    await watcher.alarm();
+    expect(await waitOf(watcher)).toBeLessThanOrEqual(10_000);
+    rpc.hide = null;
+    await watcher.alarm();
+    expect(await waitOf(app)).toBeLessThanOrEqual(0);
+    await app.alarm();
+    expect(await status(env, "app-0")).toMatchObject({ records: 2, lastError: null });
+    await watcher.alarm();
+    expect(await waitOf(watcher)).toBeGreaterThan(50_000); // and back to once a minute
+});
+
+test("an entry the watcher missed: an idle app's own check finds it, the watcher reads that stretch again, and the rest of the log stays", async () => {
+    const { net, env, apps: [app, other], watcher, rpc, log, reads, publish } = await sharedPool(2);
+    await watcher.alarm();
+    await app.alarm();
+    await other.alarm();
+    // The RPC leaves out a publish for as long as the watcher's reads overlap it.
+    await publish("repo-0", "two");
+    const missed = net.ledger.t;
+    rpc.hide = (e) => e.t === missed;
+    await watcher.alarm();
+    net.ledger.t += 10_000n;
+    await watcher.alarm();
+    rpc.hide = null;
+    await app.alarm();
+    expect(await status(env, "app-0")).toMatchObject({ records: 1, lastError: null }); // it can't know yet
+    const kept = (await log()).entries;
+
+    await app.ctx.storage.delete("auditAt"); // six hours later
+    for (let i = 0; i < 2; i++) await app.alarm();
+    expect(await status(env, "app-0")).toMatchObject({ records: 1, lastError: expect.stringContaining("log root") });
+    expect(await log()).toMatchObject({ repairing: false }); // it may only be the newest entries: not yet
+    await app.alarm();
+    expect(await log()).toMatchObject({ repairing: true, entries: kept }); // nothing thrown away
+    reads.length = 0;
+    await watcher.alarm();
+    expect(reads.every((r) => r.from >= missed - 1n)).toBe(true); // only since the app's stitch
+    expect(await log()).toMatchObject({ repairing: false, entries: kept + 1 });
+    await watcher.alarm(); // wakes who follows it
+    expect(await waitOf(app)).toBeLessThanOrEqual(0);
+    await app.alarm();
+    expect(await status(env, "app-0")).toMatchObject({ records: 2, lastError: null });
+    expect(await failuresOf(app)).toEqual({});
+});
+
+test("mismatches are counted apart from other failures, and an app whose own stitch is wrong doesn't disturb the log", async () => {
+    const { net, env, apps: [app, other], watcher, log, publish } = await sharedPool(2);
+    await watcher.alarm();
+    await app.alarm();
+    net.ledger.t += 10_000n;
+    await watcher.alarm();
+    const kept = await log(), stitch = app.stitch();
+    await app.ctx.storage.put("fails", 5); // failures of another kind before it
+    const engine = app.runOpts.fangorn.engine, read = engine.readStitch.bind(engine);
+    engine.readStitch = async (cid) => { const s = await read(cid); return { ...s, n: s.n + 1 }; };
+    await publish("repo-0", "two");
+    await watcher.alarm();
+    await app.alarm();
+    expect(await app.ctx.storage.get("mismatches")).toBe(1);
+    expect(await log()).toMatchObject({ repairing: false });
+    for (let i = 0; i < 2; i++) await app.alarm();
+    expect(await log()).toMatchObject({ repairing: true, entries: kept.entries + 1, from: kept.from });
+    await other.alarm(); // meanwhile the others read on
+    expect(await status(env, "app-1")).toMatchObject({ records: 1, lastError: null });
+    await watcher.alarm();
+    expect(await log()).toMatchObject({ repairing: false, entries: kept.entries + 1, from: kept.from });
+    // Nothing was wrong, so the next time it asks is an hour off, then longer.
+    expect(await watcher.askRepair("app-0", stitch.t)).toBe(false);
+    expect(watcher.rows("SELECT next FROM repairs WHERE app = 'app-0'")[0].next - Date.now()).toBeGreaterThan(59 * 60_000);
+    // That's the app's own wait: another's request goes ahead.
+    expect(await watcher.askRepair("app-1", stitch.t)).toBe(true);
+});
+
+test("a stopped watcher shows: an app's own check fails, instead of finding nothing new forever", async () => {
+    const { env, apps: [app], watcher } = await sharedPool(1);
+    await watcher.alarm();
+    await app.alarm();
+    expect(await status(env, "app-0")).toMatchObject({ lastError: null });
+    await watcher.ctx.storage.put("readAt", Date.now() - 60 * 60_000);
+    await app.alarm(); // checked moments ago: not again until the backstop
+    expect(await status(env, "app-0")).toMatchObject({ lastError: null });
+    await app.ctx.storage.delete("auditAt");
+    await app.alarm();
+    expect((await status(env, "app-0")).lastError).toMatch(/watcher hasn't read the chain since/);
+});
+
+test("an entry whose block was replaced leaves the kept log, once the chain has gone without it for a while", async () => {
+    const { net, env, apps: [app], watcher, log, publish } = await sharedPool(1);
+    await watcher.alarm();
+    await app.alarm();
+    // Seen at one log index, then the same transaction lands at another.
+    const ghost = { publisher: ALICE, repo: "ghost", pos: 1, parent: "0x0", head: "0x1", t: net.ledger.t, timestamp: 1n, index: 9n, id: "0xabc:7" };
+    watcher.keep([ghost]);
+    const { entries } = await log();
+    await watcher.alarm();
+    expect((await log()).entries).toBe(entries); // a lagging backend may have left it out
+    watcher.rows("UPDATE log SET missing = missing - 60000 WHERE id = '0xabc:7'");
+    await watcher.alarm();
+    expect((await log()).entries).toBe(entries - 1);
+    await publish("repo-0", "two");
+    await watcher.alarm();
+    await app.alarm();
+    expect(await status(env, "app-0")).toMatchObject({ records: 2, lastError: null });
+    // One that's back is kept.
+    const id = watcher.rows("SELECT id FROM log LIMIT 1")[0].id;
+    watcher.rows("UPDATE log SET missing = 1 WHERE id = ?", id);
+    await watcher.alarm();
+    expect(watcher.rows("SELECT missing FROM log WHERE id = ?", id)).toEqual([{ missing: null }]);
+});
+
+test("an entry left out by one late read is looked at again, and dropped if it's gone", async () => {
+    const { net, watcher, log } = await sharedPool(1);
+    await watcher.alarm();
+    watcher.keep([{ publisher: ALICE, repo: "ghost", pos: 1, parent: "0x0", head: "0x1", t: net.ledger.t, timestamp: 1n, index: 9n, id: "0xabc:7" }]);
+    const { entries } = await log();
+    net.ledger.t += 3_000n; // the next read comes ten minutes later: well past the usual overlap
+    await watcher.alarm();
+    expect((await log()).entries).toBe(entries);
+    watcher.rows("UPDATE log SET missing = missing - 60000 WHERE id = '0xabc:7'");
+    await watcher.alarm();
+    expect((await log()).entries).toBe(entries - 1);
+});
+
+/** A pool whose log goes back `windows` windows, with a missed publish to repo-0 in the newest of them. */
+async function missedPublish(windows) {
+    const p = await sharedPool(2), { net, watcher, rpc, publish, apps } = p;
+    await watcher.alarm();
+    for (const app of apps) await app.alarm();
+    for (let i = 1; i < windows; i++) { net.ledger.t += 50_000n; await watcher.alarm(); await watcher.alarm(); }
+    await publish("repo-0", "two");
+    const missed = net.ledger.t;
+    rpc.hide = (e) => e.t === missed;
+    net.ledger.t += 10_000n;
+    await watcher.alarm();
+    rpc.hide = null;
+    return { ...p, missed };
+}
+
+test("a repair stopped partway still wakes the apps for what it had found", async () => {
+    const { env, apps: [app], watcher, rpc, log, missed } = await missedPublish(3);
+    const { entries } = await log();
+    expect(await watcher.askRepair("app-0", null)).toBe(true);
+    rpc.fail = (_, to) => to < missed - 45_000n; // its first window is served, the next isn't
+    await watcher.alarm();
+    expect(await log()).toMatchObject({ repairing: true, entries: entries + 1, error: "429" });
+    await watcher.alarm();
+    expect(await waitOf(app)).toBeLessThanOrEqual(0);
+    await app.alarm();
+    expect(await status(env, "app-0")).toMatchObject({ records: 2, lastError: null });
+});
+
+test("a repair ends where the RPC's log does, and leaves the next one free to start", async () => {
+    const { watcher, rpc, log, missed } = await missedPublish(3);
+    const { entries } = await log(), first = missed - 60_000n;
+    rpc.fail = (from) => from < first && `pruned history unavailable: requested ${from}, earliest available ${first}`;
+    expect(await watcher.askRepair("app-0", null)).toBe(true);
+    await watcher.alarm();
+    expect(await log()).toMatchObject({ repairing: false, entries: entries + 1, error: null });
+    expect(await watcher.askRepair("app-1", null)).toBe(true);
+    // An RPC that doesn't say how far back it goes.
+    rpc.fail = (from) => from < first && "history has been pruned for this block";
+    await watcher.alarm();
+    expect(await log()).toMatchObject({ repairing: false, entries: entries + 1, error: null });
+});
+
+test("a repair runs while older log someone else wants is refused, and drops nothing on one incomplete answer", async () => {
+    const { watcher, rpc, log, reads, missed } = await missedPublish(2);
+    const { entries, from } = await log();
+    watcher.setSpan("from", 1n); // as if the log before that had never been read
+    await watcher.want("app-9", 0n);
+    rpc.fail = (a) => a < 1n;
+    const kept = watcher.rows("SELECT count(*) AS n FROM log WHERE block >= 1")[0].n;
+    expect(await watcher.askRepair("app-0", null)).toBe(true);
+    // The first answer for the window with the older entries leaves them all out; the second doesn't.
+    let left = null;
+    rpc.hide = () => { const r = reads.at(-1); left ??= r.to < missed ? r : null; return r === left; };
+    await watcher.alarm();
+    expect(left).not.toBeNull();
+    expect(await log()).toMatchObject({ repairing: false, error: "429" });
+    expect(watcher.rows("SELECT count(*) AS n FROM log WHERE block >= 1")[0].n).toBe(kept + 1);
+    expect(entries).toBe(kept);
+    expect(from).toBe("0");
+});
+
+test("an idle app whose stitch is older than the RPC's log isn't failed for it; a failed check doesn't undo the run", async () => {
+    const { net, env, apps: [app], watcher } = await sharedPool(1);
+    await watcher.alarm();
+    await app.alarm();
+    net.ledger.t += 200_000n;
+    watcher.rows("DELETE FROM log");
+    watcher.setSpan("from", net.ledger.t - 100n);
+    watcher.setSpan("floor", net.ledger.t - 100n);
+    await watcher.ctx.storage.put({ cursor: net.ledger.t.toString(), floorAt: Date.now(), floorOn: "public" });
+    // Its gate passed recently.
+    app.ctx.storage.sql.exec("INSERT OR REPLACE INTO meta (k, v) VALUES ('checked', ?)", JSON.stringify((net.ledger.t - 50n).toString()));
+    await app.ctx.storage.delete("auditAt");
+    await app.alarm();
+    expect(await status(env, "app-0")).toMatchObject({ lastError: null });
+    expect(await app.ctx.storage.get("auditAt")).toBeGreaterThan(Date.now() - 5_000);
+
+    let funded = 0;
+    app.fund = async () => { funded++; };
+    await app.ctx.storage.delete(["auditAt", "gas"]);
+    await watcher.ctx.storage.put("readAt", Date.now() - 60 * 60_000);
+    for (let i = 0; i < 3; i++) await app.alarm();
+    expect(funded).toBe(3);
+    expect(await app.ctx.storage.get("fails")).toBe(3); // and the wait still grows
+});
+
+test("a long log is served in pages, whole and in order", async () => {
+    const { net, env, apps: [app], watcher, publish } = await sharedPool(1);
+    for (let i = 0; i < 6; i++) await publish("repo-0", `more-${i}`);
+    await watcher.alarm();
+    watcher.page = 3;
+    const asked = [], readLog = watcher.readLog.bind(watcher);
+    watcher.readLog = async (...a) => { asked.push(a[4]); return readLog(...a); };
+    const registry = app.runOpts.fangorn.getRegistry();
+    expect(await registry.log({}, 0n, net.ledger.t)).toEqual(net.ledger.entries);
+    expect(asked.length).toBe(Math.floor(net.ledger.entries.length / 3) + 1);
+    await app.alarm();
+    expect(await status(env, "app-0")).toMatchObject({ records: 7, lastError: null });
+});
+
+/** Runs `fn(asked)` with a stand-in for every RPC: `answer(url, method)` gives a result, or throws to refuse. `logged` is console.error's output. */
+async function withRpc(answer, fn) {
+    const fetched = globalThis.fetch, error = console.error, asked = [], logged = [];
+    globalThis.fetch = async (u, init) => {
+        const url = String(u?.url ?? u), { id, method } = JSON.parse(init?.body ?? (await u.text()));
+        asked.push([url, method]);
+        try { return Response.json({ jsonrpc: "2.0", id, result: answer(url, method) ?? (method === "eth_getLogs" ? [] : "0x3e8") }); }
+        catch { return new Response("slow down", { status: 400 }); }
+    };
+    console.error = (...a) => logged.push(a.join(" "));
+    try { return await fn(asked, logged); } finally { globalThis.fetch = fetched; console.error = error; }
+}
+const SEPOLIA = "0x14a34", own = (url) => /rpc\.example/i.test(url);
+const watcherOn = async (secret, { network = "baseSepolia", ...vars } = {}) => {
+    const env = Object.assign(poolEnv(), { REGISTRY_RPC_URL: secret }, vars);
+    await call(env, "PUT", "/_pool/apps/shop", { repos: ["shop"], network });
+    return env.WATCHERS.instance(network);
+};
+
+test("REGISTRY_RPC_URL's key stays out of logs and status, however the URL is written", async () => {
+    for (const secret of ["https://rpc.example/v1/secret-key", "https://user:secret-key@rpc.example/v1/secret-key", "https://RPC.example:443/v1/secret-key", " https://rpc.example/v1?k=secret-key\n"]) {
+        let down = false;
+        await withRpc((_, method) => { if (down) throw 0; return method === "eth_chainId" ? SEPOLIA : null; }, async (asked, logged) => {
+            const watcher = await watcherOn(secret);
+            await watcher.alarm();
+            expect(await watcher.status()).toMatchObject({ lastError: null, block: "1000" });
+            expect(asked.length).toBeGreaterThan(1);
+            expect(asked.every(([url]) => own(url))).toBe(true);
+            down = true;
+            await watcher.alarm();
+            const { lastError } = await watcher.status();
+            expect(lastError).toContain("rpc.example");
+            expect(lastError + JSON.stringify(await watcher.status()) + logged.join()).not.toContain("secret-key");
+            expect(logged.length).toBeGreaterThan(0);
+        });
+    }
+    const watcher = await watcherOn("rpc.example/secret-key"); // no scheme
+    expect(watcher.textOf("Failed to parse URL from rpc.example/secret-key")).not.toContain("secret-key");
+});
+
+test("REGISTRY_RPC_URL is used on its own chain only, and a network whose own RPC works doesn't depend on it", async () => {
+    // Another chain's: asked which chain it is, then left alone.
+    await withRpc((_, method) => (method === "eth_chainId" ? SEPOLIA : null), async (asked) => {
+        const watcher = await watcherOn("https://rpc.example/key", { network: "base" });
+        await watcher.alarm();
+        expect(asked.filter(([url]) => own(url)).map(([, m]) => m)).toEqual(["eth_chainId"]);
+        expect(await watcher.status()).toMatchObject({ lastError: null, block: "1000" });
+    });
+    // Down: the public RPC is used, and it's asked again next time.
+    let down = true;
+    await withRpc((url, method) => { if (own(url) && down) throw 0; return method === "eth_chainId" ? SEPOLIA : null; }, async (asked) => {
+        const watcher = await watcherOn("https://rpc.example/key");
+        await watcher.alarm();
+        expect(await watcher.status()).toMatchObject({ lastError: null, block: "1000" });
+        down = false; asked.length = 0;
+        await watcher.alarm();
+        expect(asked.every(([url]) => own(url))).toBe(true);
+    });
+    // It works, then stops: the public one takes over in a second, and ours gets another try later.
+    down = false;
+    await withRpc((url, method) => { if (own(url) && down) throw 0; return method === "eth_chainId" ? SEPOLIA : null; }, async (asked) => {
+        const watcher = await watcherOn("https://rpc.example/key");
+        await watcher.alarm();
+        expect(watcher.rpc).toBe("own");
+        down = true;
+        await watcher.alarm();
+        expect(await waitOf(watcher)).toBeLessThanOrEqual(1_000);
+        await watcher.alarm();
+        expect(await watcher.status()).toMatchObject({ lastError: null });
+        asked.length = 0;
+        await watcher.alarm();
+        expect(asked.length).toBeGreaterThan(0);
+        expect(asked.some(([url]) => own(url))).toBe(false);
+        down = false;
+        watcher.ownAfter = 0;
+        await watcher.alarm();
+        expect(watcher.rpc).toBe("own");
+    });
+    // What the stand-in has pruned says nothing about ours; and a floor the public RPC set goes when ours takes over.
+    down = true;
+    await withRpc((url, method) => { if (own(url) && down) throw 0; return method === "eth_chainId" ? SEPOLIA : null; }, async () => {
+        const watcher = await watcherOn("https://rpc.example/key");
+        await watcher.alarm();
+        expect(watcher.rpc).toBe("fallback");
+        await watcher.want("old", 0n);
+        watcher.setSpan("from", 500n);
+        const pruned = { log: async () => { throw new Error("pruned history unavailable: requested 0, earliest available 400"); } };
+        await expect(watcher.fill(pruned)).rejects.toThrow(/pruned/);
+        expect(watcher.span("floor")).toBeNull();
+        watcher.setSpan("floor", 400n);
+        await watcher.ctx.storage.put({ floorAt: Date.now(), floorOn: "public" });
+        down = false;
+        await watcher.alarm();
+        expect(watcher.rpc).toBe("own");
+        expect(watcher.span("floor")).toBeNull();
+        expect(watcher.span("from")).toBe(0n);
+    });
+    // A sandbox with the same chain id: only its own RPC has it.
+    await withRpc((_, method) => (method === "eth_chainId" ? SEPOLIA : null), async (asked) => {
+        const watcher = await watcherOn("https://rpc.example/key", { DEPLOYMENT: JSON.stringify({ rpcUrl: "http://127.0.0.1:8545" }) });
+        await watcher.alarm();
+        expect(asked.length).toBeGreaterThan(0);
+        expect(asked.every(([url]) => url.startsWith("http://127.0.0.1:8545"))).toBe(true);
+    });
 });
