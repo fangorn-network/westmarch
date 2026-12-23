@@ -116,7 +116,7 @@ test("POST /publish: the repo by default, types checked, a file uploaded as src,
         expect(await status(publish(on, "fgn_alice", { record: { id: "x", type: "game", payload: { parent: { id: "nope" } } }, pin: ["parent"] }))).toBe(400);
         expect(await status(publish(on, "fgn_alice", { record: { id: "x", type: "game" }, file: { base64: "!!", mime: "a/b" } }))).toBe(400);
         expect(await status(publish(on, "fgn_alice", { record: { id: "x", type: "game" }, file: { base64: "AA==" } }))).toBe(400); // bytes need mime
-        expect(await status(publish(on, "fgn_alice", { record: { id: "x", type: "game" }, file: { json: "x".repeat(5 * 1024 * 1024) } }))).toBe(400);
+        expect(await status(publish(on, "fgn_alice", { record: { id: "x", type: "game" }, file: { json: "x".repeat(25 * 1024 * 1024 - 1) } }))).toBe(400);
         expect(await status(publish(on, "fgn_alice", { record: { id: "x", type: "game" }, pin: "parent" }))).toBe(400);
         expect(await status(publish({ ...on, config: { repos: ["parts", "more"], publishPerDay: 9 } }, "fgn_alice", { record: { id: "x", type: "game" } }))).toBe(404); // two repos: name one
         expect([...meta.values()]).toEqual([3]); // refused publishes aren't counted
@@ -268,3 +268,25 @@ test("batch signing: one /api/sign call with every message, epochs as strings", 
         expect(seen).toEqual([{ messages: [{ publisher: "0xA", repo: "a", epoch: "7" }, { publisher: "0xA", repo: "b", epoch: "7" }] }]);
     } finally { globalThis.fetch = real; }
 });
+
+test("binary uploads accept 25 MiB decoded in public and private views and reject one byte over", async () => {
+    const app = await memoryNetwork().client(), alice = privateKeyToAccount(generatePrivateKey());
+    const restore = fakeFangornNetwork(alice, ["samples"]);
+    const held = { kRepo: newRepoKey(), chainId: 84532, registry: "0x00000000000000000000000000000000000000cc" };
+    const on = { fangorn: app, config: { repos: ["samples"], publishPerDay: 9 }, meta: new Map(), base: "https://f", domain: MEM_DOMAIN };
+    const upload = (id, data, seal) => publish({ ...on, sealer: seal }, "fgn_alice", {
+        record: { id, type: "arbitrary" }, file: { base64: data.toString("base64"), mime: "application/octet-stream" },
+    });
+    try {
+        const data = Buffer.alloc(25 * 1024 * 1024, 0xab);
+        data[data.length - 1] = 0xcd;
+        for (const s of [null, sealer(async () => held)]) {
+            const id = s ? "private" : "public";
+            const result = await upload(id, data, s);
+            const stored = await app.getStorage().getFile(result.src);
+            const actual = s ? await s.openFile(alice.address.toLowerCase(), "samples", id, stored) : stored;
+            expect(data.equals(actual)).toBe(true);
+        }
+        await expect(upload("over", Buffer.alloc(data.length + 1))).rejects.toMatchObject({ status: 400, message: "files are up to 25 MiB" });
+    } finally { restore(); }
+}, 30000);

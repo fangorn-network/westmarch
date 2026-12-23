@@ -91,7 +91,7 @@ export const BASE = {
     },
     publish: {
         name: "publish",
-        description: "Publish a record into your own repo, publicly and permanently, signed by your wallet (show the person what will be published first). Needs this MCP added with your grant from fangorn.network as the bearer. `file` is uploaded to storage and becomes payload.src: { json } for content (stored as JSON), or { base64, mime } for a binary file, up to 5 MB. `pin` names payload keys that hold references ({ publisher?, repo?, id }, or lists of them) to other records: each is pinned to that record's current version. Publishing an id you already have replaces it.",
+        description: "Publish a record into your own repo, publicly and permanently, signed by your wallet (show the person what will be published first). Needs this MCP added with your grant from fangorn.network as the bearer. `file` is uploaded to storage and becomes payload.src: { json } for content (stored as JSON), or { base64, mime } for a binary file, up to 25 MiB decoded. `pin` names payload keys that hold references ({ publisher?, repo?, id }, or lists of them) to other records: each is pinned to that record's current version. Publishing an id you already have replaces it.",
         inputSchema: { type: "object", required: ["record"], properties: {
             repo: { type: "string", description: "Which repo (default: the app's, when it has one)" },
             record: { type: "object", required: ["id", "type"], properties: {

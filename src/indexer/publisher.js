@@ -94,7 +94,7 @@ export async function publishAs({ fangorn, owner, sign, domain, relay }, repo, r
 
 const fail = (status, message) => Object.assign(new Error(message), { status });
 
-export const MAX_FILE = 5 * 1024 * 1024;
+export const MAX_FILE = 25 * 1024 * 1024;
 export const MAX_RECORDS = 500; // per commit: what one CAR upload carries reliably
 export const MAX_COMMITS = 50;  // per call: what fangorn.network signs at once // ponytail: base64 through one JSON body; signed uploads straight to storage past this
 
@@ -103,9 +103,20 @@ function bytesOf(file) {
     let bytes;
     if (file && typeof file === "object" && "json" in file) bytes = new TextEncoder().encode(JSON.stringify(file.json));
     else if (typeof file?.base64 === "string" && typeof file.mime === "string" && file.mime) {
-        try { bytes = Uint8Array.from(atob(file.base64), (c) => c.charCodeAt(0)); } catch { throw fail(400, "file.base64 isn't base64"); }
+        // Avoid Uint8Array.from(string, fn): it allocates a JS array of all decoded bytes.
+        const data = file.base64;
+        if (data.length > 4 * Math.ceil(MAX_FILE / 3) && data.replace(/[\t\n\f\r ]/g, "").length > 4 * Math.ceil(MAX_FILE / 3))
+            throw fail(400, `files are up to ${MAX_FILE >> 20} MiB`);
+        try {
+            if (Uint8Array.fromBase64) bytes = Uint8Array.fromBase64(data);
+            else {
+                const raw = atob(data);
+                bytes = new Uint8Array(raw.length);
+                for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+            }
+        } catch { throw fail(400, "file.base64 isn't base64"); }
     } else throw fail(400, "file is { json } or { base64, mime }");
-    if (bytes.length > MAX_FILE) throw fail(400, `files are up to ${MAX_FILE >> 20} MB`);
+    if (bytes.length > MAX_FILE) throw fail(400, `files are up to ${MAX_FILE >> 20} MiB`);
     return bytes;
 }
 
