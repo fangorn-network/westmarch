@@ -32,7 +32,7 @@
 
 import { Validator } from "@cfworker/json-schema";
 
-export const MAX_CHECKED_FILE = 25 * 1024 * 1024; // files published straight to a repo can be bigger than /publish takes; Workers RPC carries ~32 MiB
+export const MAX_CHECKED_FILE = 25 * 1024 * 1024; // match the decoded /publish limit; Workers RPC carries ~32 MiB
 
 /** A type's description, whether CONFIG.types gives it as a string or as { description, schema, rules }. */
 export const describe = (t) => (typeof t === "string" ? t : t?.description ?? "");

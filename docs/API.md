@@ -220,7 +220,7 @@ A repo in the app's config may be a prefix: any name ending in `*`. For example,
 | Status | Body | Description |
 |---|---|---|
 | `200` | [`PublishResult`](#publishresult) | Published and read back |
-| `400` | [`Error`](#error) | Malformed body, `type` not in `Config.types`, file over 5 MB, or a pinned record that doesn't exist |
+| `400` | [`Error`](#error) | Malformed body, `type` not in `Config.types`, file over 25 MiB, or a pinned record that doesn't exist |
 | `401` | [`Error`](#error) | No bearer, or fangorn.network doesn't recognize it |
 | `403` | [`Error`](#error) | The grant doesn't cover `repo`, or the app doesn't follow the bearer's `repo` |
 | `404` | [`Error`](#error) | Publishing is off (`Config.publishPerDay` unset), or `repo` isn't one of the app's |
@@ -474,7 +474,7 @@ One of:
 | JSON | `json`: any | JSON, without `mime` |
 | Bytes | `base64`: string, `mime`: string | The decoded bytes; `mime` is set as `payload.mime` |
 
-At most 5 MB decoded. Its CID is set as `payload.src`, overwriting any given one.
+At most 25 MiB decoded. Its CID is set as `payload.src`, overwriting any given one.
 
 ### PublishRequest
 

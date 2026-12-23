@@ -259,7 +259,7 @@ components:
 
   responses:
     BadRequest:
-      description: Malformed body, `type` not in the app's types, a file over 5 MB, or a pinned record that doesn't exist
+      description: Malformed body, `type` not in the app's types, a file over 25 MiB, or a pinned record that doesn't exist
       content:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
@@ -455,7 +455,7 @@ components:
         type: { type: string }
 
     File:
-      description: Uploaded before the record; its CID becomes `payload.src`. At most 5 MB decoded.
+      description: Uploaded before the record; its CID becomes `payload.src`. At most 25 MiB decoded.
       oneOf:
         - title: JSON
           type: object
